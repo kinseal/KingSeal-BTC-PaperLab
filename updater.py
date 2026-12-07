@@ -33,7 +33,7 @@ UPDATABLE_FILES = {
     "main.py", "updater.py", "run.sh", "install_desktop.sh", "README.md", "VERSION", "release.sh", "kingseal-btc-paperlab.png",
 }
 REQUIRED_FILES = {"main.py", "updater.py", "run.sh", "install_desktop.sh", "README.md", "VERSION"}
-USER_AGENT = "KingSeal-BTC-PaperLab-Updater/1.2.1"
+USER_AGENT = "KingSeal-BTC-PaperLab-Updater/1.3.0"
 
 
 def validate_repo(repo: str) -> tuple[str, str]:
@@ -283,6 +283,10 @@ def apply_update(repo: str, version: str, url: str, digest: str, target_dir: Pat
             version_file = target_dir / "VERSION"
             if version_file.read_text(encoding="utf-8").strip() != version:
                 raise RuntimeError("Post-install version verification failed.")
+            # Refresh the Linux app-menu entry and app icon after updating.
+            subprocess.run(["bash", str(target_dir / "install_desktop.sh")],
+                           cwd=str(target_dir), check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             for name in UPDATABLE_FILES:
                 target = target_dir / name

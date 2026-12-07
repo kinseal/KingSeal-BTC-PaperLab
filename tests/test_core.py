@@ -274,8 +274,8 @@ class PaperLabTests(unittest.TestCase):
 
 class UpdaterTests(unittest.TestCase):
     def test_semver_release_comparison(self):
-        self.assertTrue(updater.is_newer_version("v1.2.1", "1.1.9"))
-        self.assertFalse(updater.is_newer_version("1.2.1", "1.2.1"))
+        self.assertTrue(updater.is_newer_version("v1.3.0", "1.1.9"))
+        self.assertFalse(updater.is_newer_version("1.3.0", "1.3.0"))
         with self.assertRaises(ValueError):
             updater.version_parts("latest")
 
@@ -294,7 +294,7 @@ class UpdaterTests(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as zf:
                 zf.writestr("../main.py", "x")
             with self.assertRaises(RuntimeError):
-                updater._extract_allowlisted(archive, staging, "1.2.1")
+                updater._extract_allowlisted(archive, staging, "1.3.0")
 
     def test_download_verifies_github_sha256_digest(self):
         payload = b"verified-release-content"
@@ -319,7 +319,7 @@ class UpdaterTests(unittest.TestCase):
             dest = Path(td) / "release.zip"
             with patch.object(updater.urllib.request, "urlopen", return_value=FakeResponse()):
                 updater._download_verified(
-                    "https://github.com/acme/paperlab/releases/download/v1.2.1/file.zip",
+                    "https://github.com/acme/paperlab/releases/download/v1.3.0/file.zip",
                     expected, dest,
                 )
             self.assertEqual(dest.read_bytes(), payload)
@@ -348,8 +348,8 @@ class UpdaterTests(unittest.TestCase):
                 path.write_text(body, encoding="utf-8")
             archive = root / "new.zip"
             new_files = dict(old_files)
-            new_files["main.py"] = 'APP_VERSION = "1.2.1"\n'
-            new_files["VERSION"] = "1.2.1\n"
+            new_files["main.py"] = 'APP_VERSION = "1.3.0"\n'
+            new_files["VERSION"] = "1.3.0\n"
             new_files["README.md"] = "New release\n"
             new_files["release.sh"] = "#!/bin/sh\nexit 0\n"
             with zipfile.ZipFile(archive, "w") as zf:
@@ -363,22 +363,23 @@ class UpdaterTests(unittest.TestCase):
                  patch.object(updater, "_download_verified", side_effect=fake_download), \
                  patch.object(updater, "_wait_for_parent_exit"), \
                  patch.object(updater, "fetch_latest_release", return_value={
-                     "version": "1.2.1",
-                     "download_url": "https://github.com/acme/paperlab/releases/download/v1.2.1/file.zip",
+                     "version": "1.3.0",
+                     "download_url": "https://github.com/acme/paperlab/releases/download/v1.3.0/file.zip",
                      "digest": "sha256:" + "0" * 64,
                  }), \
-                 patch.object(updater.subprocess, "Popen") as launch:
+                 patch.object(updater.subprocess, "run") as refresh_desktop, patch.object(updater.subprocess, "Popen") as launch:
                 updater.apply_update(
-                    "acme/paperlab", "1.2.1",
-                    "https://github.com/acme/paperlab/releases/download/v1.2.1/file.zip",
+                    "acme/paperlab", "1.3.0",
+                    "https://github.com/acme/paperlab/releases/download/v1.3.0/file.zip",
                     "sha256:" + "0" * 64, target, 0,
                 )
 
-            self.assertIn('APP_VERSION = "1.2.1"', (target / "main.py").read_text())
-            self.assertEqual((target / "VERSION").read_text().strip(), "1.2.1")
+            self.assertIn('APP_VERSION = "1.3.0"', (target / "main.py").read_text())
+            self.assertEqual((target / "VERSION").read_text().strip(), "1.3.0")
             self.assertEqual(state_file.read_text(), '{"cash":993.04,"trades":[]}')
             self.assertTrue((data_dir / "last-update.json").is_file())
             self.assertTrue(list((data_dir / "update-backups").iterdir()))
+            refresh_desktop.assert_called_once()
             launch.assert_called_once()
 
     def test_release_archive_contains_only_expected_flat_files(self):
@@ -390,7 +391,7 @@ class UpdaterTests(unittest.TestCase):
                     zf.write(root / name, name)
             staging = Path(td) / "staging"
             staging.mkdir()
-            written = updater._extract_allowlisted(archive, staging, "1.2.1")
+            written = updater._extract_allowlisted(archive, staging, "1.3.0")
             self.assertTrue(updater.REQUIRED_FILES.issubset(written))
 
 

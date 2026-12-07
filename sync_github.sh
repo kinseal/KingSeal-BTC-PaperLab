@@ -50,7 +50,7 @@ if git -C "$TARGET_DIR" diff --cached --quiet; then
   echo "No source changes to publish." >&2
   exit 1
 fi
-git -C "$TARGET_DIR" commit -m "Release v$VERSION: scrollable glass UI and strategy filters"
+git -C "$TARGET_DIR" commit -m "Release v$VERSION: macOS-inspired graphite desktop UI"
 git -C "$TARGET_DIR" tag -a "v$VERSION" -m "KingSeal BTC PaperLab v$VERSION"
 git -C "$TARGET_DIR" push origin main
 git -C "$TARGET_DIR" push origin "v$VERSION"

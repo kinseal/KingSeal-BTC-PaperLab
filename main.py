@@ -25,7 +25,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 APP_NAME = "KingSeal BTC PaperLab"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 STATE_SCHEMA_VERSION = 2
 UPDATE_ASSET_NAME = "KingSeal_BTC_PaperLab.zip"
 DEFAULT_UPDATE_REPO = "kinseal/KingSeal-BTC-PaperLab"
@@ -39,20 +39,20 @@ _KRAKEN_REQUEST_LOCK = threading.Lock()
 _KRAKEN_LAST_REQUEST_AT = 0.0
 _KRAKEN_MIN_REQUEST_GAP_SECONDS = 1.05
 
-# Deep navy + layered blue surfaces give Tk a lightweight glass-inspired look.
-# Tk does not expose desktop-level acrylic blur consistently across Linux window managers.
-BG = "#070d18"
-PANEL = "#111e30"
-PANEL2 = "#0b1727"
-BORDER = "#28425e"
-TEXT = "#edf5ff"
-MUTED = "#9bb2cb"
-BLUE = "#70baff"
-CYAN = "#a4e5ff"
-GREEN = "#4bd9a3"
-RED = "#ff748b"
-AMBER = "#ffd080"
-GLASS_HIGHLIGHT = "#365b7d"
+# macOS Tahoe-inspired graphite + ice-blue palette.
+# Tk stays lightweight; this is a native Linux desktop UI, not a macOS binary.
+BG = "#0b0c10"
+PANEL = "#191b22"
+PANEL2 = "#12141a"
+BORDER = "#30343e"
+TEXT = "#f5f5f7"
+MUTED = "#a0a4af"
+BLUE = "#84b8ff"
+CYAN = "#b5d3ff"
+GREEN = "#30d158"
+RED = "#ff453a"
+AMBER = "#ff9f0a"
+GLASS_HIGHLIGHT = "#46505f"
 
 DATA_DIR = Path.home() / ".local" / "share" / "kingseal-btc-paperlab"
 STATE_FILE = DATA_DIR / "state.json"
@@ -917,6 +917,23 @@ class App(tk.Tk):
         self.after(6 * 60 * 60 * 1000, self.periodic_update_check)
 
     def _setup_style(self) -> None:
+        # Prefer an installed modern sans font. macOS SF fonts are not redistributed;
+        # on Linux we fall back cleanly to Inter, DejaVu Sans or the Tk default.
+        try:
+            from tkinter import font as tkfont
+            installed = {name.casefold(): name for name in tkfont.families(self)}
+            fallback_family = tkfont.nametofont("TkDefaultFont").cget("family")
+            family = next((installed[name.casefold()] for name in
+                           ("SF Pro Text", "SF Pro Display", "Inter", "DejaVu Sans", "Liberation Sans")
+                           if name.casefold() in installed), fallback_family)
+            for font_name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont"):
+                try:
+                    tkfont.nametofont(font_name).configure(family=family)
+                except tk.TclError:
+                    pass
+        except Exception:
+            family = "TkDefaultFont"
+
         style = ttk.Style(self)
         try:
             style.theme_use("clam")
@@ -924,60 +941,101 @@ class App(tk.Tk):
             pass
         style.configure("TCombobox", fieldbackground=PANEL2, background=PANEL,
                         foreground=TEXT, arrowcolor=CYAN, bordercolor=BORDER,
-                        lightcolor=GLASS_HIGHLIGHT, darkcolor=BG, padding=7)
+                        lightcolor=GLASS_HIGHLIGHT, darkcolor=BG, padding=8,
+                        font=(family, 10))
         style.map("TCombobox", fieldbackground=[("readonly", PANEL2)],
-                  foreground=[("readonly", TEXT)], selectbackground=[("readonly", "#20476c")])
+                  foreground=[("readonly", TEXT)], selectbackground=[("readonly", "#31445f")])
         style.configure("Treeview", background=PANEL2, fieldbackground=PANEL2,
-                        foreground=TEXT, rowheight=31, borderwidth=0,
-                        font=("TkDefaultFont", 9))
-        style.configure("Treeview.Heading", background="#182a40", foreground=CYAN,
-                        relief="flat", padding=(10, 9), font=("TkDefaultFont", 9, "bold"))
-        style.map("Treeview", background=[("selected", "#214a70")],
+                        foreground=TEXT, rowheight=34, borderwidth=0,
+                        font=(family, 9), relief="flat")
+        style.configure("Treeview.Heading", background="#252832", foreground=CYAN,
+                        relief="flat", padding=(11, 10), font=(family, 9, "bold"))
+        style.map("Treeview", background=[("selected", "#31445f")],
                   foreground=[("selected", "#ffffff")])
-        style.configure("Vertical.TScrollbar", background="#25415d", troughcolor=BG,
-                        bordercolor=BG, arrowcolor=CYAN, relief="flat", width=10)
-        style.map("Vertical.TScrollbar", background=[("active", "#3b668a")])
+        style.configure("Vertical.TScrollbar", background="#343a46", troughcolor=BG,
+                        bordercolor=BG, arrowcolor=CYAN, relief="flat", width=11)
+        style.map("Vertical.TScrollbar", background=[("active", "#566171")])
+        style.configure("Horizontal.TScrollbar", background="#343a46", troughcolor=BG,
+                        bordercolor=BG, arrowcolor=CYAN, relief="flat", width=11)
 
     def _build_shell(self) -> None:
         shell = tk.Frame(self, bg=BG)
         shell.pack(fill="both", expand=True)
 
-        sidebar = tk.Frame(shell, bg="#091421", width=218,
+        # macOS-inspired in-app title strip with working close / minimise / zoom controls.
+        # The normal Linux window decorations remain enabled for reliable window-manager behavior.
+        chrome = tk.Frame(shell, bg="#1b1d23", height=40,
+                          highlightbackground="#30343e", highlightthickness=1)
+        chrome.pack(side="top", fill="x")
+        chrome.pack_propagate(False)
+        traffic = tk.Frame(chrome, bg="#1b1d23")
+        traffic.pack(side="left", padx=(15, 8))
+
+        def _add_window_light(color: str, action: Any) -> None:
+            dot = tk.Canvas(traffic, width=14, height=14, bg="#1b1d23",
+                            highlightthickness=0, cursor="hand2")
+            oval = dot.create_oval(1, 1, 13, 13, fill=color, outline=color)
+            dot.pack(side="left", padx=(0, 7))
+            dot.bind("<Button-1>", lambda _event: action())
+            dot.bind("<Enter>", lambda _event: dot.itemconfigure(oval, outline="#ffffff"))
+            dot.bind("<Leave>", lambda _event: dot.itemconfigure(oval, outline=color))
+
+        def _toggle_zoom() -> None:
+            if getattr(self, "_mac_zoomed", False):
+                previous = getattr(self, "_mac_previous_geometry", "")
+                if previous:
+                    self.geometry(previous)
+                self._mac_zoomed = False
+            else:
+                self._mac_previous_geometry = self.geometry()
+                sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+                self.geometry(f"{sw}x{max(600, sh - 34)}+0+28")
+                self._mac_zoomed = True
+
+        _add_window_light("#ff5f57", self.destroy)
+        _add_window_light("#febc2e", self.iconify)
+        _add_window_light("#28c840", _toggle_zoom)
+        tk.Label(chrome, text=f"{APP_NAME}", bg="#1b1d23", fg="#e7e9ef",
+                 font=("TkDefaultFont", 9, "bold")).place(relx=0.5, rely=0.5, anchor="center")
+        tk.Label(chrome, text=f"v{APP_VERSION}   ·   PAPER ONLY", bg="#1b1d23", fg="#a8afbd",
+                 font=("TkDefaultFont", 8, "bold")).pack(side="right", padx=16)
+
+        sidebar = tk.Frame(shell, bg="#111319", width=218,
                            highlightbackground="#172d44", highlightthickness=1)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
-        brand = tk.Frame(sidebar, bg="#091421")
+        brand = tk.Frame(sidebar, bg="#111319")
         brand.pack(fill="x", padx=17, pady=(22, 28))
-        logo = tk.Label(brand, text="KS", bg="#153653", fg=CYAN,
+        logo = tk.Label(brand, text="KS", bg="#2d3b50", fg=CYAN,
                         font=("TkDefaultFont", 17, "bold"), width=3, height=2,
-                        highlightbackground="#3c6b92", highlightthickness=1)
+                        highlightbackground="#667b98", highlightthickness=1)
         logo.pack(side="left", padx=(0, 11))
-        btxt = tk.Frame(brand, bg="#091421")
+        btxt = tk.Frame(brand, bg="#111319")
         btxt.pack(side="left", fill="y")
-        tk.Label(btxt, text="KINGSEAL", bg="#091421", fg=TEXT,
+        tk.Label(btxt, text="KINGSEAL", bg="#111319", fg=TEXT,
                  font=("TkDefaultFont", 11, "bold")).pack(anchor="w", pady=(5, 0))
-        tk.Label(btxt, text="BTC PAPERLAB", bg="#091421", fg=BLUE,
+        tk.Label(btxt, text="BTC PAPERLAB", bg="#111319", fg=BLUE,
                  font=("TkDefaultFont", 8, "bold")).pack(anchor="w", pady=(2, 0))
-        tk.Frame(sidebar, bg="#315271", height=1).pack(fill="x", padx=16, pady=(0, 16))
-        tk.Label(sidebar, text="WORKSPACE", bg="#091421", fg="#7894b2",
+        tk.Frame(sidebar, bg="#303640", height=1).pack(fill="x", padx=16, pady=(0, 16))
+        tk.Label(sidebar, text="WORKSPACE", bg="#111319", fg="#8e95a3",
                  font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=19, pady=(0, 9))
         for name, icon in [("Dashboard", "◫"), ("Paper Trader", "◎"),
                            ("Backtest Lab", "⌁"), ("Knowledge Base", "▤"), ("Settings", "⚙")]:
             btn = tk.Button(sidebar, text=f"{icon}   {name}", anchor="w", padx=16, pady=12,
-                            relief="flat", bd=0, bg="#0c1928", fg=MUTED,
+                            relief="flat", bd=0, bg="#191b22", fg=MUTED,
                             activebackground="#1c3854", activeforeground=TEXT,
                             highlightthickness=1, highlightbackground="#172b40",
                             font=("TkDefaultFont", 10), cursor="hand2",
                             command=lambda n=name: self.show_page(n))
             btn.pack(fill="x", padx=10, pady=3)
-            btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg="#142a40") if b.cget("bg") != "#173653" else None)
-            btn.bind("<Leave>", lambda _e, b=btn, n=name: b.configure(bg="#173653" if self.current_page == n else "#0c1928"))
+            btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg="#28313f") if b.cget("bg") != "#2a3749" else None)
+            btn.bind("<Leave>", lambda _e, b=btn, n=name: b.configure(bg="#2a3749" if self.current_page == n else "#191b22"))
             self.nav_buttons[name] = btn
-        spacer = tk.Frame(sidebar, bg="#091421")
+        spacer = tk.Frame(sidebar, bg="#111319")
         spacer.pack(fill="both", expand=True)
-        tk.Frame(sidebar, bg="#315271", height=1).pack(fill="x", padx=16, pady=(0, 12))
+        tk.Frame(sidebar, bg="#303640", height=1).pack(fill="x", padx=16, pady=(0, 12))
         tk.Label(sidebar, text="BTC/EUR ONLY  ·  PAPER MODE\nNO REAL ORDERS  ·  NO API KEY",
-                 bg="#091421", fg="#7693b2", justify="left",
+                 bg="#111319", fg="#7693b2", justify="left",
                  font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=18, pady=(0, 20))
 
         main = tk.Frame(shell, bg=BG)
@@ -991,7 +1049,7 @@ class App(tk.Tk):
                                    font=("TkDefaultFont", 20, "bold"))
         self.page_title.pack(anchor="w", pady=(8, 0))
         tk.Label(title_wrap, text="BTC / EUR  ·  MARKET INTELLIGENCE WORKSPACE",
-                 bg=BG, fg="#7895b4", font=("TkDefaultFont", 8, "bold")).pack(anchor="w", pady=(2, 0))
+                 bg=BG, fg="#8e95a3", font=("TkDefaultFont", 8, "bold")).pack(anchor="w", pady=(2, 0))
         self.header_status = tk.Label(header, text="● CONNECTING", bg=BG, fg=AMBER,
                                       font=("TkDefaultFont", 9, "bold"))
         self.header_status.pack(side="right", padx=(12, 0), pady=(16, 0))
@@ -999,11 +1057,11 @@ class App(tk.Tk):
         self.refresh_btn.pack(side="right", padx=6, pady=(10, 0))
         self.bot_btn = self._button(header, "▶  Start paper bot", self.toggle_bot, compact=True, primary=True)
         self.bot_btn.pack(side="right", padx=6, pady=(10, 0))
-        tk.Frame(main, bg="#1d3550", height=1).pack(fill="x", padx=24, pady=(0, 8))
+        tk.Frame(main, bg="#303640", height=1).pack(fill="x", padx=24, pady=(0, 8))
 
-        self.update_banner = tk.Frame(main, bg="#302719", highlightbackground=AMBER, highlightthickness=1)
+        self.update_banner = tk.Frame(main, bg="#30271d", highlightbackground=AMBER, highlightthickness=1)
         self.update_banner_label = tk.Label(self.update_banner,
-            text="THIS APP IS AN OLDER VERSION. PLEASE UPDATE.", bg="#302719", fg=AMBER,
+            text="THIS APP IS AN OLDER VERSION. PLEASE UPDATE.", bg="#30271d", fg=AMBER,
             font=("TkDefaultFont", 9, "bold"))
         self.update_banner_label.pack(side="left", padx=14, pady=9)
         self.update_banner_button = self._button(self.update_banner, "Update now", self.install_update,
@@ -1056,24 +1114,29 @@ class App(tk.Tk):
         return "break"
 
     def _button(self, parent: tk.Widget, text: str, command: Any, compact: bool = False, primary: bool = False) -> tk.Button:
-        bg = "#1b4c75" if primary else "#13243a"
-        hover = "#28638f" if primary else "#203a55"
-        fg = TEXT if primary else CYAN
+        bg = "#3978c8" if primary else "#252832"
+        hover = "#4b8be0" if primary else "#343945"
+        fg = "#ffffff" if primary else CYAN
         button = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
                            activebackground=hover, activeforeground="white",
-                           relief="flat", bd=0, padx=14 if compact else 18,
+                           relief="flat", bd=0, padx=15 if compact else 19,
                            pady=8 if compact else 11, highlightthickness=1,
-                           highlightbackground="#315474", highlightcolor=CYAN,
+                           highlightbackground="#46505f", highlightcolor=CYAN,
                            font=("TkDefaultFont", 9, "bold"), cursor="hand2")
         button.bind("<Enter>", lambda _e: button.configure(bg=hover))
         button.bind("<Leave>", lambda _e: button.configure(bg=bg))
         return button
 
     def _card(self, parent: tk.Widget, title: str, value: str = "—", sub: str = "") -> tuple[tk.Frame, tk.Label, tk.Label]:
-        frame = tk.Frame(parent, bg=PANEL, highlightbackground=GLASS_HIGHLIGHT, highlightthickness=1)
-        tk.Label(frame, text=title.upper(), bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=14, pady=(12,4))
-        val = tk.Label(frame, text=value, bg=PANEL, fg=TEXT, font=("TkDefaultFont", 18, "bold")); val.pack(anchor="w", padx=14)
-        sublabel = tk.Label(frame, text=sub, bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8)); sublabel.pack(anchor="w", padx=14, pady=(2,12))
+        frame = tk.Frame(parent, bg=PANEL, highlightbackground="#333945", highlightthickness=1)
+        tk.Label(frame, text=title.upper(), bg=PANEL, fg=MUTED,
+                 font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=16, pady=(13, 5))
+        val = tk.Label(frame, text=value, bg=PANEL, fg=TEXT,
+                       font=("TkDefaultFont", 19, "bold"))
+        val.pack(anchor="w", padx=16)
+        sublabel = tk.Label(frame, text=sub, bg=PANEL, fg=MUTED,
+                            font=("TkDefaultFont", 8))
+        sublabel.pack(anchor="w", padx=16, pady=(3, 13))
         return frame, val, sublabel
 
     def _build_pages(self) -> None:
@@ -1300,7 +1363,7 @@ class App(tk.Tk):
         self.page_title.config(text=name)
         for nav_name, button in self.nav_buttons.items():
             active = nav_name == name
-            button.configure(bg="#173653" if active else "#0c1928",
+            button.configure(bg="#2a3749" if active else "#191b22",
                              fg=CYAN if active else MUTED,
                              highlightbackground="#3e759f" if active else "#172b40")
         self.content_canvas.yview_moveto(0.0)
