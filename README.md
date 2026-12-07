@@ -1,52 +1,67 @@
-# KingSeal BTC PaperLab 1.1.1
+# KingSeal BTC PaperLab 1.2.0
 
-A lightweight native Tkinter app for **BTC/EUR paper trading only**. It uses public Kraken market data, requires no exchange account or API key, and contains no authenticated exchange code or real-order route.
+A lightweight Linux desktop BTC/EUR paper-trading lab. It uses public Kraken market data, needs no exchange account or API key, and has no real-order route. The user interface is native Tkinter with a dark, layered, glass-inspired navy/blue design. A global scroll area makes every page and the full Settings page reachable on smaller laptop screens.
 
-## What's new in 1.1.1
+## What's new in 1.2.0
 
-- One-shot EMA 12/26 bullish-crossover entries. A still-active bullish trend cannot trigger repeated entries after every exit.
-- Confirmation filters: EMA 50 above/rising, RSI 50–66, ATR percentage band and minimum relative volume.
-- Default planned risk capped at 0.25% equity per position and position notional capped at 15% of equity.
-- Daily mark-to-market equity-loss breaker (1% default), max 3 opened trades per local day, 8 closed-candle cooldown and pause after 2 consecutive losing trades.
-- Spread filter, quote/candle validation and automatic pause on feed/network/data errors. The user must manually resume after a feed problem.
-- Public Kraken REST calls are serialized with a conservative 1.05-second minimum gap to respect its public market-data rate guidance.
-- Simulated fees on both sides and slippage included in position sizing and trade P/L.
-- Stops and targets handled conservatively. A candle touching both downside and upside levels is treated as a downside exit; a new trailing stop only becomes active on the following candle.
-- Backtests use a signal on a closed candle and a fill no earlier than the next candle open, account for fees/slippage, and report a chronological 30% holdout period.
-- GitHub Releases updater: checks on startup and every six hours, shows **“THIS APP IS AN OLDER VERSION · vX IS AVAILABLE”**, verifies the release asset SHA-256 digest, keeps a backup, preserves account data and restarts the app after the user chooses Update.
+- Scrollable workspace with mouse-wheel, touchpad, Page Up and Page Down support.
+- Refreshed desktop UI: deeper navy/blue surfaces, clearer navigation, styled data tables and scrollbars, stronger visual hierarchy and a dedicated updater panel at the top of Settings.
+- GitHub updater defaults to `kinseal/KingSeal-BTC-PaperLab`; the repository field is visible without scrolling through the entire Settings page. Users can save/check the source or open Releases directly.
+- Linux desktop integration: application-menu entry, desktop shortcut, custom icon and `StartupWMClass` for Xfce panel grouping.
+- Fixed update-check scheduling: the six-hour updater timer is no longer re-created every market refresh.
+- Additional deterministic signal filters: Wilder ADX trend-strength confirmation, MACD histogram confirmation, RSI momentum slope, candle-close quality, and a maximum distance from EMA 26 to avoid chasing extended candles.
+- Dashboard shows ADX and MACD histogram alongside EMA, RSI and ATR.
+- Existing safety rules remain: one-shot bullish crossover, spread gate, cooldown, trade-count cap, loss-streak breaker, mark-to-market daily circuit, cost-aware sizing, fees, slippage and data validation.
+- The source bundle includes an optional window icon. The release asset deliberately keeps the original v1.1.1 updater file allow-list compatible.
 
 ## Important limits
 
-No trading strategy or software can be guaranteed error-free, profitable, or safe. This app is a transparent rule-based simulator, not a trained GPT/Claude model. It has 18 curated learning notes and source links; it does not ingest one million articles. More data does not by itself make a strategy reliable.
+The interface is **glass-inspired**, not true OS-level acrylic blur. Tk does not expose a consistent desktop blur API across Linux window managers. The app deliberately keeps its standard-library Tkinter runtime light for older hardware.
 
-The backtest is a simplified candle-level simulation. It cannot reproduce the exact intrabar price path, order-book queue, exchange latency, market impact or every real execution condition. A stop price is not a guaranteed fill price. Historical performance is not a forecast. Kraken's public OHLC endpoint returns at most 720 candles per request, so the built-in backtest is useful for experimentation, not enough to validate a strategy across market regimes.
+The strategy is a transparent deterministic rule engine, **not an AI model trained on millions of articles**. More indicators and more text do not guarantee a trading edge. The new ADX/MACD/candle filters make the entry rules more selective and easier to audit; they do not prove profitability or eliminate losses. No strategy or software can be guaranteed error-free, profitable, or safe.
+
+The backtest is a simplified candle-level simulation. It cannot reproduce exact intrabar price paths, order-book queue, exchange latency, market impact or every execution condition. A stop price is not a guaranteed fill price. Historical performance is not a forecast. Kraken's public OHLC endpoint returns at most 720 candles per request, so built-in tests cover limited samples rather than every BTC market regime.
 
 ## Requirements
 
 - Linux with Python 3 and Tkinter.
-- Internet access for live Kraken public market data and release checks.
+- Internet access for live Kraken public market data and GitHub release checks.
 - No Python package or API key required.
 
-On Ubuntu/Linux Lite:
+On Linux Lite / Ubuntu:
 
 ```bash
 sudo apt install python3-tk
-chmod +x run.sh install_desktop.sh
-./install_desktop.sh  # optional menu shortcut
+chmod +x run.sh install_desktop.sh release.sh sync_github.sh
+./install_desktop.sh
 ./run.sh
 ```
 
-## App updater setup (one-time)
+`install_desktop.sh` installs an application-menu entry, an icon, and a desktop shortcut. To pin it to the Xfce panel, open Applications, find **KingSeal BTC PaperLab**, right-click it, and choose **Add to Panel**. Alternatively drag the app entry from the Applications Menu or Application Finder onto the panel.
 
-The updater is implemented, but it needs a public GitHub repository that publishes releases. No repository is preconfigured or bundled with this build.
+## Application updater
 
-1. Create a public GitHub repository for this app and push the contents of this project.
-2. Keep the `.github/workflows/release.yml` workflow in the repository.
-3. Push a version tag matching `VERSION` and `APP_VERSION`, for example `v1.1.1`. GitHub Actions runs tests and publishes `KingSeal_BTC_PaperLab.zip` as the release asset.
-4. Open **Settings → Application Updater** in the app and enter the repository as `owner/name`.
-5. The app checks at startup and every six hours. When a newer release exists it shows an older-version banner. Press **Update now** to pause the paper bot, download and verify the release, back up source files, preserve your account data and restart the app.
+The updater is configured by default for the public repository `kinseal/KingSeal-BTC-PaperLab`.
 
-The app only accepts a public release with the exact asset name `KingSeal_BTC_PaperLab.zip`, a valid GitHub SHA-256 digest, a matching semantic version and a flat allow-listed archive. The digest checks download integrity; it is not a publisher signature. Only use a repository you control and trust.
+- Checks on startup and every six hours.
+- Settings → Application Updater shows the repository input and the check/update status.
+- The release must be a stable GitHub Release with the exact asset name `KingSeal_BTC_PaperLab.zip` and a valid GitHub SHA-256 digest.
+- Before installation the updater checks the archive digest, expected filenames, flat paths, semantic version and app version. It backs up app files and leaves the local simulator data directory untouched.
+- The app closes and restarts after the user confirms **Update now**. The paper bot is paused; it never auto-resumes after an update.
+
+The digest checks download integrity. It is not a publisher signature. Only use a repository you control and trust.
+
+## Publish an update to the existing GitHub repository
+
+This version includes `.github/workflows/release.yml`, tests and `sync_github.sh`. The script copies the new sources into an existing clean local checkout, creates a version commit and annotated tag, then pushes both:
+
+```bash
+./sync_github.sh "$HOME/Downloads/KingSeal_BTC_PaperLab_v1.1.1"
+```
+
+Replace the path if your old Git folder is elsewhere. The target must have `origin` set to `https://github.com/kinseal/KingSeal-BTC-PaperLab.git`, be on `main`, and have no uncommitted changes. Pushing the tag starts GitHub Actions, which runs the tests and publishes the release asset. Monitor:
+
+https://github.com/kinseal/KingSeal-BTC-PaperLab/actions
 
 To build the release archive locally:
 
@@ -54,11 +69,11 @@ To build the release archive locally:
 ./release.sh
 ```
 
-The archive is created at `dist/KingSeal_BTC_PaperLab.zip`.
+It runs compile checks and unit tests, then creates `dist/KingSeal_BTC_PaperLab.zip` and a SHA-256 file.
 
 ## Strategy outline
 
-The bot looks for a *fresh* EMA 12/26 bullish crossover on closed BTC/EUR candles. It also checks EMA 50 trend alignment and slope, RSI, ATR percentage and volume. A signal is not a forecast. The bot is long-only; no leverage, short selling or real orders exist.
+The bot looks for a *fresh* EMA 12/26 bullish crossover on closed BTC/EUR candles. It also checks EMA 50 trend alignment and slope, RSI band and slope, Wilder ADX trend strength, positive/improving MACD histogram, ATR percentage, volume, candle-close quality and distance from EMA 26. Entries are long-only and use simulated spread, fees and slippage. A signal is not a forecast.
 
 Default simulation guardrails:
 
@@ -84,7 +99,7 @@ Virtual account state and update preferences are stored locally under:
 ~/.local/share/kingseal-btc-paperlab/
 ```
 
-The self-updater never includes or replaces this data folder. The bot always restarts paused. It will pause automatically after invalid or unavailable market data and requires manual resumption.
+The updater never includes or replaces this data folder. The bot always restarts paused. It pauses automatically after invalid or unavailable market data and requires manual resumption.
 
 ## Testing
 
@@ -101,7 +116,6 @@ python3 -m unittest discover -s tests -v
 - Kraken OHLCVT history: https://support.kraken.com/articles/360047124832-downloadable-historical-ohlcvt-market-data
 - AFM crypto risks: https://www.afm.nl/nl-nl/consumenten/themas/crypto/risicos-van-crypto
 - CFTC virtual-currency trading risks: https://www.cftc.gov/LearnAndProtect/AdvisoriesAndArticles/understand_risks_of_virtual_currency.html
-- CFTC pump-and-dump advisory: https://www.cftc.gov/LearnAndProtect/AdvisoriesAndArticles/beware_virtual_currency_pump_dump.html
 - FINRA stop-order risks: https://www.finra.org/rules-guidance/notices/16-19
 - ESMA / EU crypto-asset warning: https://www.esma.europa.eu/press-news/esma-news/eu-supervisory-authorities-warn-consumers-risks-and-limited-protection-certain
 - GitHub REST API releases: https://docs.github.com/en/rest/releases/releases

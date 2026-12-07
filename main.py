@@ -25,9 +25,10 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 APP_NAME = "KingSeal BTC PaperLab"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 STATE_SCHEMA_VERSION = 2
 UPDATE_ASSET_NAME = "KingSeal_BTC_PaperLab.zip"
+DEFAULT_UPDATE_REPO = "kinseal/KingSeal-BTC-PaperLab"
 API_BASE = "https://api.kraken.com/0/public"
 PAIR = "XBTEUR"
 POLL_SECONDS = 30
@@ -38,17 +39,20 @@ _KRAKEN_REQUEST_LOCK = threading.Lock()
 _KRAKEN_LAST_REQUEST_AT = 0.0
 _KRAKEN_MIN_REQUEST_GAP_SECONDS = 1.05
 
-BG = "#080d16"
-PANEL = "#101a29"
-PANEL2 = "#0c1421"
-BORDER = "#1c2b40"
-TEXT = "#e7f0fb"
-MUTED = "#91a6bf"
-BLUE = "#62b6ff"
-CYAN = "#8ad8ff"
-GREEN = "#47d7a0"
-RED = "#ff7185"
-AMBER = "#ffc66d"
+# Deep navy + layered blue surfaces give Tk a lightweight glass-inspired look.
+# Tk does not expose desktop-level acrylic blur consistently across Linux window managers.
+BG = "#070d18"
+PANEL = "#111e30"
+PANEL2 = "#0b1727"
+BORDER = "#28425e"
+TEXT = "#edf5ff"
+MUTED = "#9bb2cb"
+BLUE = "#70baff"
+CYAN = "#a4e5ff"
+GREEN = "#4bd9a3"
+RED = "#ff748b"
+AMBER = "#ffd080"
+GLASS_HIGHLIGHT = "#365b7d"
 
 DATA_DIR = Path.home() / ".local" / "share" / "kingseal-btc-paperlab"
 STATE_FILE = DATA_DIR / "state.json"
@@ -205,7 +209,7 @@ def finite_positive(value: Any) -> bool:
 def request_json(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     query = urllib.parse.urlencode(params or {})
     url = f"{API_BASE}/{path}" + (f"?{query}" if query else "")
-    req = urllib.request.Request(url, headers={"User-Agent": "KingSeal-BTC-PaperLab/1.1.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": f"KingSeal-BTC-PaperLab/{APP_VERSION}"})
     global _KRAKEN_LAST_REQUEST_AT
     # Serialize every public REST request (ticker, OHLC and backtest) and leave
     # a conservative gap so rapid UI actions cannot accidentally flood Kraken.
@@ -321,48 +325,111 @@ def atr(candles: list[dict[str, float]], period: int = 14) -> list[float]:
     return out
 
 
+def adx(candles: list[dict[str, float]], period: int = 14) -> list[float]:
+    """Wilder ADX. Values before the warm-up window are zero, never guessed."""
+    n = len(candles)
+    out = [0.0] * n
+    if n < period * 2 + 1:
+        return out
+    tr = [0.0] * n
+    plus_dm = [0.0] * n
+    minus_dm = [0.0] * n
+    for i in range(1, n):
+        up = candles[i]["high"] - candles[i - 1]["high"]
+        down = candles[i - 1]["low"] - candles[i]["low"]
+        plus_dm[i] = up if up > down and up > 0 else 0.0
+        minus_dm[i] = down if down > up and down > 0 else 0.0
+        previous_close = candles[i - 1]["close"]
+        tr[i] = max(candles[i]["high"] - candles[i]["low"],
+                    abs(candles[i]["high"] - previous_close),
+                    abs(candles[i]["low"] - previous_close))
+
+    smooth_tr = sum(tr[1:period + 1])
+    smooth_plus = sum(plus_dm[1:period + 1])
+    smooth_minus = sum(minus_dm[1:period + 1])
+    dx = [0.0] * n
+    for i in range(period, n):
+        if i > period:
+            smooth_tr = smooth_tr - smooth_tr / period + tr[i]
+            smooth_plus = smooth_plus - smooth_plus / period + plus_dm[i]
+            smooth_minus = smooth_minus - smooth_minus / period + minus_dm[i]
+        if smooth_tr > 0:
+            plus_di = 100.0 * smooth_plus / smooth_tr
+            minus_di = 100.0 * smooth_minus / smooth_tr
+            denominator = plus_di + minus_di
+            dx[i] = 100.0 * abs(plus_di - minus_di) / denominator if denominator > 0 else 0.0
+
+    first_adx_index = period * 2 - 1
+    initial_dx = dx[period:first_adx_index + 1]
+    if len(initial_dx) != period:
+        return out
+    out[first_adx_index] = sum(initial_dx) / period
+    for i in range(first_adx_index + 1, n):
+        out[i] = (out[i - 1] * (period - 1) + dx[i]) / period
+    return out
+
+
 def calculate_indicators(candles: list[dict[str, float]]) -> dict[str, list[float]]:
     closes = [c["close"] for c in candles]
-    return {"ema12": ema(closes, 12), "ema26": ema(closes, 26), "ema50": ema(closes, 50),
-            "rsi14": rsi(closes, 14), "atr14": atr(candles, 14)}
+    fast = ema(closes, 12)
+    slow = ema(closes, 26)
+    macd_line = [a - b for a, b in zip(fast, slow)]
+    macd_signal = ema(macd_line, 9)
+    macd_hist = [a - b for a, b in zip(macd_line, macd_signal)]
+    return {"ema12": fast, "ema26": slow, "ema50": ema(closes, 50),
+            "rsi14": rsi(closes, 14), "atr14": atr(candles, 14),
+            "adx14": adx(candles, 14), "macd_hist": macd_hist}
 
 
 def entry_setup_at(candles: list[dict[str, float]], ind: dict[str, list[float]], i: int) -> tuple[bool, str]:
-    """One-shot bullish EMA cross, confirmed by trend, momentum and volatility.
+    """Selective one-shot BTC long setup using completed candles only.
 
-    All inputs are closed candles at or before i. This deliberately avoids the old
-    persistent BUY BIAS behaviour that could repeatedly re-enter a still-active trend.
+    This is a deterministic rule engine, not a prediction model. It intentionally
+    prefers no trade over a low-quality setup and reports every failed gate.
     """
     if i < 100:
         return False, "Waiting for 100 closed candles to warm up trend indicators."
+    required = ("ema12", "ema26", "ema50", "rsi14", "atr14", "adx14", "macd_hist")
+    if any(key not in ind or len(ind[key]) <= i for key in required):
+        return False, "Indicator data is incomplete; new entries are blocked."
+    candle = candles[i]
     prev_fast, fast = ind["ema12"][i - 1], ind["ema12"][i]
     prev_slow, slow = ind["ema26"][i - 1], ind["ema26"][i]
     trend = ind["ema50"][i]
-    price = candles[i]["close"]
+    price = candle["close"]
     rsi_value = ind["rsi14"][i]
     atr_value = ind["atr14"][i]
+    adx_value = ind["adx14"][i]
+    macd_now = ind["macd_hist"][i]
+    macd_prev = ind["macd_hist"][i - 1]
     atr_pct = atr_value / price * 100 if price > 0 else 0.0
     ema50_rising = trend > ind["ema50"][i - 5]
     volume_window = [c["volume"] for c in candles[max(0, i - 20):i]]
     avg_volume = sum(volume_window) / len(volume_window) if volume_window else 0.0
-    volume_ok = avg_volume <= 0 or candles[i]["volume"] >= avg_volume * 0.65
+    volume_ok = avg_volume <= 0 or candle["volume"] >= avg_volume * 0.70
+    candle_range = max(candle["high"] - candle["low"], 1e-12)
+    close_location = (price - candle["low"]) / candle_range
+    extension_atr = (price - slow) / atr_value if atr_value > 0 else float("inf")
     crossed_up = prev_fast <= prev_slow and fast > slow
     filters = [
         (crossed_up, "No fresh EMA 12/26 bullish crossover."),
-        (price > trend and slow > ind["ema50"][i], "Trend is not aligned above EMA 50."),
+        (price > trend and slow > trend, "Trend is not aligned above EMA 50."),
         (ema50_rising, "EMA 50 is not rising."),
-        (50.0 <= rsi_value <= 66.0, "RSI is outside the 50–66 entry band."),
+        (50.0 <= rsi_value <= 66.0 and rsi_value >= ind["rsi14"][i - 2], "RSI is outside the 50–66 band or momentum is fading."),
+        (18.0 <= adx_value <= 55.0, "ADX does not confirm a usable trend (required 18–55)."),
+        (macd_now > 0 and macd_now >= macd_prev, "MACD histogram is not positive and improving."),
         (0.28 <= atr_pct <= 3.0, "Volatility is too low or too high for the cost-aware stop/target model."),
-        (atr_value * 3.5 >= max(atr_value * 2.5, price * 0.008) * 1.2,
-         "Potential target is too small relative to the protective stop."),
+        (extension_atr <= 1.8, "Price is too extended above EMA 26; the bot will not chase."),
+        (candle["close"] >= candle["open"] and close_location >= 0.55, "Latest closed candle lacks bullish close confirmation."),
         (volume_ok, "Volume is weak versus its recent average."),
     ]
     failed = [reason for ok, reason in filters if not ok]
+    passed = len(filters) - len(failed)
     if failed:
-        return False, failed[0]
+        return False, f"Confluence {passed}/{len(filters)}. " + " ".join(failed[:3])
     return True, (
-        "Fresh bullish EMA 12/26 crossover with EMA 50 trend alignment, rising trend, "
-        "RSI confirmation, acceptable ATR% and volume. This is a rule-based setup, not a forecast."
+        f"Confluence {passed}/{len(filters)}: fresh EMA crossover, rising EMA 50, RSI, ADX, "
+        "positive MACD, ATR, non-extended price, bullish candle and volume. Rule-based setup only; not a forecast."
     )
 
 
@@ -373,16 +440,18 @@ def strategy_signal(candles: list[dict[str, float]], ind: dict[str, list[float]]
     price = candles[i]["close"]
     fast, slow, trend = ind["ema12"][i], ind["ema26"][i], ind["ema50"][i]
     strength = ind["rsi14"][i]
+    adx_value = ind.get("adx14", [0.0] * len(candles))[i]
+    atr_value = ind["atr14"][i]
     setup, reason = entry_setup_at(candles, ind, i)
     if setup:
         return "BUY SETUP", reason, strength
-    if price < trend or fast < slow:
-        return "DEFENSIVE", "Trend structure is weak. No new long entry is allowed.", strength
-    if strength > 70:
-        return "HOT / WAIT", "Momentum is extended; the bot will not chase price.", strength
+    if price < trend or fast < slow or adx_value < 15:
+        return "DEFENSIVE", reason, strength
+    if strength > 70 or (atr_value > 0 and (price - slow) / atr_value > 2.2):
+        return "HOT / WAIT", reason, strength
     if strength < 40:
-        return "WEAK / WAIT", "Momentum is weak; oversold conditions are not a buy signal.", strength
-    return "WAIT / NO CROSS", reason, strength
+        return "WEAK / WAIT", reason, strength
+    return "WAIT / FILTERED", reason, strength
 
 
 class PaperAccount:
@@ -799,11 +868,20 @@ class EquityChart(tk.Canvas):
 
 class App(tk.Tk):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(className="KingSealBTC-PaperLab")
         self.title(f"{APP_NAME} v{APP_VERSION}")
-        self.geometry("1180x760")
-        self.minsize(1000, 660)
+        screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        win_w = min(1360, max(1080, screen_w - 48))
+        win_h = min(860, max(650, screen_h - 72))
+        self.geometry(f"{win_w}x{win_h}+{max(0, (screen_w-win_w)//2)}+{max(0, (screen_h-win_h)//2)}")
+        self.minsize(min(1080, screen_w), min(650, screen_h))
         self.configure(bg=BG)
+        try:
+            icon_file = Path(__file__).with_name("kingseal-btc-paperlab.png")
+            if icon_file.is_file():
+                self.iconphoto(True, tk.PhotoImage(file=str(icon_file)))
+        except tk.TclError:
+            pass
         self.account = PaperAccount()
         self.interval_name = "15m"
         self.ticker: dict[str, Any] = {}
@@ -815,7 +893,13 @@ class App(tk.Tk):
         self.feed_error = ""
         self.backtest_result: dict[str, Any] | None = None
         self.app_config = load_app_config()
-        self.update_repo = str(self.app_config.get("update_repo", "")).strip()
+        self.update_repo = str(self.app_config.get("update_repo") or DEFAULT_UPDATE_REPO).strip()
+        if self.app_config.get("update_repo") != self.update_repo:
+            self.app_config["update_repo"] = self.update_repo
+            try:
+                save_app_config(self.app_config)
+            except OSError:
+                pass
         self.latest_release: dict[str, Any] | None = None
         self.latest_release_repo = self.update_repo
         self.update_checking = False
@@ -834,56 +918,159 @@ class App(tk.Tk):
 
     def _setup_style(self) -> None:
         style = ttk.Style(self)
-        try: style.theme_use("clam")
-        except tk.TclError: pass
-        style.configure("TCombobox", fieldbackground=PANEL, background=PANEL, foreground=TEXT, arrowcolor=BLUE)
-        style.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)])
-        style.configure("Treeview", background=PANEL2, fieldbackground=PANEL2, foreground=TEXT, rowheight=27, borderwidth=0)
-        style.configure("Treeview.Heading", background=PANEL, foreground=CYAN, relief="flat")
-        style.map("Treeview", background=[("selected", "#173456")])
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TCombobox", fieldbackground=PANEL2, background=PANEL,
+                        foreground=TEXT, arrowcolor=CYAN, bordercolor=BORDER,
+                        lightcolor=GLASS_HIGHLIGHT, darkcolor=BG, padding=7)
+        style.map("TCombobox", fieldbackground=[("readonly", PANEL2)],
+                  foreground=[("readonly", TEXT)], selectbackground=[("readonly", "#20476c")])
+        style.configure("Treeview", background=PANEL2, fieldbackground=PANEL2,
+                        foreground=TEXT, rowheight=31, borderwidth=0,
+                        font=("TkDefaultFont", 9))
+        style.configure("Treeview.Heading", background="#182a40", foreground=CYAN,
+                        relief="flat", padding=(10, 9), font=("TkDefaultFont", 9, "bold"))
+        style.map("Treeview", background=[("selected", "#214a70")],
+                  foreground=[("selected", "#ffffff")])
+        style.configure("Vertical.TScrollbar", background="#25415d", troughcolor=BG,
+                        bordercolor=BG, arrowcolor=CYAN, relief="flat", width=10)
+        style.map("Vertical.TScrollbar", background=[("active", "#3b668a")])
 
     def _build_shell(self) -> None:
-        shell = tk.Frame(self, bg=BG); shell.pack(fill="both", expand=True)
-        sidebar = tk.Frame(shell, bg="#0a1220", width=190); sidebar.pack(side="left", fill="y"); sidebar.pack_propagate(False)
-        brand = tk.Frame(sidebar, bg="#0a1220"); brand.pack(fill="x", padx=16, pady=(20, 26))
-        tk.Label(brand, text="KS", bg="#122b46", fg=CYAN, font=("TkDefaultFont", 16, "bold"), width=3, height=1).pack(side="left", padx=(0,10))
-        btxt = tk.Frame(brand, bg="#0a1220"); btxt.pack(side="left")
-        tk.Label(btxt, text="KINGSEAL", bg="#0a1220", fg=TEXT, font=("TkDefaultFont", 11, "bold")).pack(anchor="w")
-        tk.Label(btxt, text="BTC PAPERLAB", bg="#0a1220", fg=BLUE, font=("TkDefaultFont", 8, "bold")).pack(anchor="w")
-        tk.Label(sidebar, text="WORKSPACE", bg="#0a1220", fg="#637c99", font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=18, pady=(0,8))
-        for name, icon in [("Dashboard", "◫"), ("Paper Trader", "◎"), ("Backtest Lab", "⌁"), ("Knowledge Base", "▤"), ("Settings", "⚙")]:
-            btn = tk.Button(sidebar, text=f"{icon}   {name}", anchor="w", padx=16, pady=11, relief="flat", bd=0,
-                            bg="#0a1220", fg=MUTED, activebackground="#13243a", activeforeground=TEXT,
-                            font=("TkDefaultFont", 10), command=lambda n=name: self.show_page(n))
-            btn.pack(fill="x", padx=8, pady=2); self.nav_buttons[name] = btn
-        spacer = tk.Frame(sidebar, bg="#0a1220"); spacer.pack(fill="both", expand=True)
-        tk.Label(sidebar, text="BTC/EUR ONLY\nNO REAL ORDERS\nNO API KEY", bg="#0a1220", fg="#6e8aa9", justify="left", font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=18, pady=18)
+        shell = tk.Frame(self, bg=BG)
+        shell.pack(fill="both", expand=True)
 
-        main = tk.Frame(shell, bg=BG); main.pack(side="left", fill="both", expand=True)
-        header = tk.Frame(main, bg=BG, height=64); header.pack(fill="x", padx=22, pady=(15, 5)); header.pack_propagate(False)
-        self.page_title = tk.Label(header, text="Dashboard", bg=BG, fg=TEXT, font=("TkDefaultFont", 19, "bold")); self.page_title.pack(side="left", anchor="center")
-        self.header_status = tk.Label(header, text="● CONNECTING", bg=BG, fg=AMBER, font=("TkDefaultFont", 9, "bold")); self.header_status.pack(side="right", padx=(12,0))
-        self.refresh_btn = self._button(header, "↻  Refresh", self.refresh_market, compact=True); self.refresh_btn.pack(side="right", padx=6)
-        self.bot_btn = self._button(header, "▶  Start paper bot", self.toggle_bot, compact=True, primary=True); self.bot_btn.pack(side="right", padx=6)
-        self.update_banner = tk.Frame(main, bg="#2a2115", highlightbackground=AMBER, highlightthickness=1)
-        self.update_banner_label = tk.Label(self.update_banner, text="THIS APP IS AN OLDER VERSION. PLEASE UPDATE.",
-                                            bg="#2a2115", fg=AMBER, font=("TkDefaultFont", 9, "bold"))
-        self.update_banner_label.pack(side="left", padx=12, pady=8)
-        self.update_banner_button = self._button(self.update_banner, "Update now", self.install_update, compact=True, primary=True)
-        self.update_banner_button.pack(side="right", padx=8, pady=4)
+        sidebar = tk.Frame(shell, bg="#091421", width=218,
+                           highlightbackground="#172d44", highlightthickness=1)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        brand = tk.Frame(sidebar, bg="#091421")
+        brand.pack(fill="x", padx=17, pady=(22, 28))
+        logo = tk.Label(brand, text="KS", bg="#153653", fg=CYAN,
+                        font=("TkDefaultFont", 17, "bold"), width=3, height=2,
+                        highlightbackground="#3c6b92", highlightthickness=1)
+        logo.pack(side="left", padx=(0, 11))
+        btxt = tk.Frame(brand, bg="#091421")
+        btxt.pack(side="left", fill="y")
+        tk.Label(btxt, text="KINGSEAL", bg="#091421", fg=TEXT,
+                 font=("TkDefaultFont", 11, "bold")).pack(anchor="w", pady=(5, 0))
+        tk.Label(btxt, text="BTC PAPERLAB", bg="#091421", fg=BLUE,
+                 font=("TkDefaultFont", 8, "bold")).pack(anchor="w", pady=(2, 0))
+        tk.Frame(sidebar, bg="#315271", height=1).pack(fill="x", padx=16, pady=(0, 16))
+        tk.Label(sidebar, text="WORKSPACE", bg="#091421", fg="#7894b2",
+                 font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=19, pady=(0, 9))
+        for name, icon in [("Dashboard", "◫"), ("Paper Trader", "◎"),
+                           ("Backtest Lab", "⌁"), ("Knowledge Base", "▤"), ("Settings", "⚙")]:
+            btn = tk.Button(sidebar, text=f"{icon}   {name}", anchor="w", padx=16, pady=12,
+                            relief="flat", bd=0, bg="#0c1928", fg=MUTED,
+                            activebackground="#1c3854", activeforeground=TEXT,
+                            highlightthickness=1, highlightbackground="#172b40",
+                            font=("TkDefaultFont", 10), cursor="hand2",
+                            command=lambda n=name: self.show_page(n))
+            btn.pack(fill="x", padx=10, pady=3)
+            btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg="#142a40") if b.cget("bg") != "#173653" else None)
+            btn.bind("<Leave>", lambda _e, b=btn, n=name: b.configure(bg="#173653" if self.current_page == n else "#0c1928"))
+            self.nav_buttons[name] = btn
+        spacer = tk.Frame(sidebar, bg="#091421")
+        spacer.pack(fill="both", expand=True)
+        tk.Frame(sidebar, bg="#315271", height=1).pack(fill="x", padx=16, pady=(0, 12))
+        tk.Label(sidebar, text="BTC/EUR ONLY  ·  PAPER MODE\nNO REAL ORDERS  ·  NO API KEY",
+                 bg="#091421", fg="#7693b2", justify="left",
+                 font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=18, pady=(0, 20))
+
+        main = tk.Frame(shell, bg=BG)
+        main.pack(side="left", fill="both", expand=True)
+        header = tk.Frame(main, bg=BG, height=76)
+        header.pack(fill="x", padx=24, pady=(13, 5))
+        header.pack_propagate(False)
+        title_wrap = tk.Frame(header, bg=BG)
+        title_wrap.pack(side="left", fill="y")
+        self.page_title = tk.Label(title_wrap, text="Dashboard", bg=BG, fg=TEXT,
+                                   font=("TkDefaultFont", 20, "bold"))
+        self.page_title.pack(anchor="w", pady=(8, 0))
+        tk.Label(title_wrap, text="BTC / EUR  ·  MARKET INTELLIGENCE WORKSPACE",
+                 bg=BG, fg="#7895b4", font=("TkDefaultFont", 8, "bold")).pack(anchor="w", pady=(2, 0))
+        self.header_status = tk.Label(header, text="● CONNECTING", bg=BG, fg=AMBER,
+                                      font=("TkDefaultFont", 9, "bold"))
+        self.header_status.pack(side="right", padx=(12, 0), pady=(16, 0))
+        self.refresh_btn = self._button(header, "↻  Refresh", self.refresh_market, compact=True)
+        self.refresh_btn.pack(side="right", padx=6, pady=(10, 0))
+        self.bot_btn = self._button(header, "▶  Start paper bot", self.toggle_bot, compact=True, primary=True)
+        self.bot_btn.pack(side="right", padx=6, pady=(10, 0))
+        tk.Frame(main, bg="#1d3550", height=1).pack(fill="x", padx=24, pady=(0, 8))
+
+        self.update_banner = tk.Frame(main, bg="#302719", highlightbackground=AMBER, highlightthickness=1)
+        self.update_banner_label = tk.Label(self.update_banner,
+            text="THIS APP IS AN OLDER VERSION. PLEASE UPDATE.", bg="#302719", fg=AMBER,
+            font=("TkDefaultFont", 9, "bold"))
+        self.update_banner_label.pack(side="left", padx=14, pady=9)
+        self.update_banner_button = self._button(self.update_banner, "Update now", self.install_update,
+                                                  compact=True, primary=True)
+        self.update_banner_button.pack(side="right", padx=9, pady=5)
         self.update_banner.pack_forget()
-        self.content = tk.Frame(main, bg=BG); self.content.pack(fill="both", expand=True, padx=22, pady=(5,18))
+
+        # All workspace pages live in one vertical scroll area. This is important
+        # on 1366x768 laptops: lower Settings controls remain reachable by wheel/touchpad.
+        self.content_view = tk.Frame(main, bg=BG)
+        self.content_view.pack(fill="both", expand=True, padx=(24, 12), pady=(5, 13))
+        self.content_canvas = tk.Canvas(self.content_view, bg=BG, highlightthickness=0,
+                                        borderwidth=0, yscrollincrement=24)
+        self.content_scrollbar = ttk.Scrollbar(self.content_view, orient="vertical",
+                                               command=self.content_canvas.yview)
+        self.content_canvas.configure(yscrollcommand=self.content_scrollbar.set)
+        self.content_scrollbar.pack(side="right", fill="y", padx=(5, 0))
+        self.content_canvas.pack(side="left", fill="both", expand=True)
+        self.content = tk.Frame(self.content_canvas, bg=BG)
+        self.content_window = self.content_canvas.create_window((0, 0), window=self.content,
+                                                                 anchor="nw")
+        self.content.bind("<Configure>", self._sync_scroll_region)
+        self.content_canvas.bind("<Configure>", self._fit_scroll_width)
+        self.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
+        self.bind_all("<Button-4>", self._on_mousewheel, add="+")
+        self.bind_all("<Button-5>", self._on_mousewheel, add="+")
+        self.bind_all("<Prior>", lambda _e: self.content_canvas.yview_scroll(-1, "pages"), add="+")
+        self.bind_all("<Next>", lambda _e: self.content_canvas.yview_scroll(1, "pages"), add="+")
         self._build_pages()
 
+    def _sync_scroll_region(self, _event: Any = None) -> None:
+        if hasattr(self, "content_canvas"):
+            self.content_canvas.configure(scrollregion=self.content_canvas.bbox("all"))
+
+    def _fit_scroll_width(self, event: Any) -> None:
+        if hasattr(self, "content_window"):
+            self.content_canvas.itemconfigure(self.content_window, width=event.width)
+
+    def _on_mousewheel(self, event: Any) -> str:
+        if getattr(event, "num", None) == 4:
+            units = -3
+        elif getattr(event, "num", None) == 5:
+            units = 3
+        else:
+            units = -1 * int(event.delta / 120) if event.delta else 0
+            if units == 0 and event.delta:
+                units = -1 if event.delta > 0 else 1
+        if units:
+            self.content_canvas.yview_scroll(units * 2, "units")
+        return "break"
+
     def _button(self, parent: tk.Widget, text: str, command: Any, compact: bool = False, primary: bool = False) -> tk.Button:
-        bg = "#16436c" if primary else PANEL
+        bg = "#1b4c75" if primary else "#13243a"
+        hover = "#28638f" if primary else "#203a55"
         fg = TEXT if primary else CYAN
-        return tk.Button(parent, text=text, command=command, bg=bg, fg=fg, activebackground="#205783", activeforeground="white",
-                         relief="flat", bd=0, padx=12 if compact else 16, pady=8 if compact else 10,
-                         font=("TkDefaultFont", 9, "bold"), cursor="hand2")
+        button = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
+                           activebackground=hover, activeforeground="white",
+                           relief="flat", bd=0, padx=14 if compact else 18,
+                           pady=8 if compact else 11, highlightthickness=1,
+                           highlightbackground="#315474", highlightcolor=CYAN,
+                           font=("TkDefaultFont", 9, "bold"), cursor="hand2")
+        button.bind("<Enter>", lambda _e: button.configure(bg=hover))
+        button.bind("<Leave>", lambda _e: button.configure(bg=bg))
+        return button
 
     def _card(self, parent: tk.Widget, title: str, value: str = "—", sub: str = "") -> tuple[tk.Frame, tk.Label, tk.Label]:
-        frame = tk.Frame(parent, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        frame = tk.Frame(parent, bg=PANEL, highlightbackground=GLASS_HIGHLIGHT, highlightthickness=1)
         tk.Label(frame, text=title.upper(), bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=14, pady=(12,4))
         val = tk.Label(frame, text=value, bg=PANEL, fg=TEXT, font=("TkDefaultFont", 18, "bold")); val.pack(anchor="w", padx=14)
         sublabel = tk.Label(frame, text=sub, bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8)); sublabel.pack(anchor="w", padx=14, pady=(2,12))
@@ -923,7 +1110,7 @@ class App(tk.Tk):
         metrics = tk.Frame(right, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); metrics.pack(fill="x", pady=(0,10))
         tk.Label(metrics, text="INDICATORS", bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=13, pady=(12,7))
         self.metric_labels = {}
-        for key in ["EMA 12", "EMA 26", "EMA 50", "RSI 14", "ATR 14", "ATR %"]:
+        for key in ["EMA 12", "EMA 26", "EMA 50", "RSI 14", "ATR 14", "ATR %", "ADX 14", "MACD hist"]:
             row = tk.Frame(metrics, bg=PANEL); row.pack(fill="x", padx=13, pady=3)
             tk.Label(row, text=key, bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8)).pack(side="left")
             v = tk.Label(row, text="—", bg=PANEL, fg=TEXT, font=("TkDefaultFont", 8, "bold")); v.pack(side="right")
@@ -1008,57 +1195,119 @@ class App(tk.Tk):
         if KNOWLEDGE: self.show_knowledge(0)
 
     def _build_settings_page(self) -> None:
-        page = tk.Frame(self.content, bg=BG); self.pages["Settings"] = page
-        tk.Label(page, text="SIMULATOR SETTINGS", bg=BG, fg=TEXT, font=("TkDefaultFont", 13, "bold")).pack(anchor="w", pady=(0,5))
-        tk.Label(page, text="These values affect virtual fills only. Changes never connect to an exchange account.", bg=BG, fg=MUTED, font=("TkDefaultFont", 9)).pack(anchor="w", pady=(0,14))
-        panel = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); panel.pack(anchor="nw", fill="x")
+        page = tk.Frame(self.content, bg=BG)
+        self.pages["Settings"] = page
+        tk.Label(page, text="SETTINGS & APP CONTROL", bg=BG, fg=TEXT,
+                 font=("TkDefaultFont", 14, "bold")).pack(anchor="w", pady=(2, 5))
+        tk.Label(page, text="Configure automatic updates, simulator risk limits and local data.",
+                 bg=BG, fg=MUTED, font=("TkDefaultFont", 9)).pack(anchor="w", pady=(0, 15))
+
+        # Put updater first so the repository field is visible without hunting through the page.
+        updater = tk.Frame(page, bg="#12243a", highlightbackground="#47739b", highlightthickness=1)
+        updater.pack(fill="x", pady=(0, 14))
+        head = tk.Frame(updater, bg="#12243a")
+        head.pack(fill="x", padx=18, pady=(15, 5))
+        tk.Label(head, text="↻  APPLICATION UPDATER", bg="#12243a", fg=CYAN,
+                 font=("TkDefaultFont", 11, "bold")).pack(side="left")
+        tk.Label(head, text=f"INSTALLED v{APP_VERSION}", bg="#12243a", fg="#92b9d8",
+                 font=("TkDefaultFont", 8, "bold")).pack(side="right")
+        tk.Label(updater,
+                 text="Connect to your public GitHub repository. The app checks for releases at startup and every 6 hours. Update files are SHA-256 checked before installation; your virtual account data stays outside the app folder.",
+                 bg="#12243a", fg=MUTED, wraplength=900, justify="left",
+                 font=("TkDefaultFont", 9)).pack(anchor="w", fill="x", padx=18, pady=(0, 12))
+        repo_row = tk.Frame(updater, bg="#12243a")
+        repo_row.pack(fill="x", padx=18, pady=(0, 8))
+        tk.Label(repo_row, text="GitHub repository", bg="#12243a", fg=TEXT,
+                 font=("TkDefaultFont", 9, "bold")).pack(anchor="w", pady=(0, 5))
+        repo_input_row = tk.Frame(repo_row, bg="#12243a")
+        repo_input_row.pack(fill="x")
+        self.update_repo_var = tk.StringVar(value=self.update_repo or DEFAULT_UPDATE_REPO)
+        self.update_repo_entry = tk.Entry(repo_input_row, textvariable=self.update_repo_var,
+                 bg="#091625", fg=TEXT, insertbackground=TEXT, relief="flat",
+                 highlightthickness=1, highlightbackground="#315474", highlightcolor=CYAN,
+                 font=("TkDefaultFont", 10))
+        self.update_repo_entry.pack(side="left", fill="x", expand=True, ipady=8, padx=(0, 10))
+        self._button(repo_input_row, "Save + check updates", self.save_update_source_and_check,
+                     primary=True).pack(side="left")
+        self.update_status_label = tk.Label(updater,
+            text=("Repository saved · automatic release checks enabled" if self.update_repo else "Enter owner/name to connect updates."),
+            bg="#12243a", fg=GREEN if self.update_repo else MUTED,
+            font=("TkDefaultFont", 9, "bold"), anchor="w")
+        self.update_status_label.pack(fill="x", padx=18, pady=(3, 10))
+        actions = tk.Frame(updater, bg="#12243a")
+        actions.pack(anchor="w", padx=18, pady=(0, 15))
+        self._button(actions, "Check again", self.check_updates, compact=True).pack(side="left", padx=(0, 8))
+        self._button(actions, "Open GitHub releases ↗", self.open_update_releases, compact=True).pack(side="left")
+
+        risk_panel = tk.Frame(page, bg=PANEL, highlightbackground=GLASS_HIGHLIGHT, highlightthickness=1)
+        risk_panel.pack(fill="x", pady=(0, 14))
+        tk.Label(risk_panel, text="PAPER-TRADING RISK CONTROLS", bg=PANEL, fg=CYAN,
+                 font=("TkDefaultFont", 10, "bold")).pack(anchor="w", padx=18, pady=(15, 7))
+        tk.Label(risk_panel, text="These limits affect virtual fills only. They are guardrails, not a guarantee against losses.",
+                 bg=PANEL, fg=MUTED, wraplength=900, justify="left",
+                 font=("TkDefaultFont", 9)).pack(anchor="w", padx=18, pady=(0, 8))
         self.setting_vars: dict[str, tk.StringVar] = {}
         fields = [
-            ("max_risk_pct", "Planned equity risk per trade (%)", "0.25"),
-            ("max_position_pct", "Maximum position value (% of equity)", "15"),
-            ("daily_loss_pct", "Daily equity-loss pause limit (%)", "1"),
-            ("fee_pct", "Simulated fee per side (%)", "0.26"),
-            ("slippage_pct", "Simulated slippage per side (%)", "0.05"),
-            ("max_spread_pct", "Maximum spread allowed for new entries (%)", "0.15"),
+            ("max_risk_pct", "Planned equity risk per trade (%)"),
+            ("max_position_pct", "Maximum position value (% of equity)"),
+            ("daily_loss_pct", "Daily equity-loss pause limit (%)"),
+            ("fee_pct", "Simulated fee per side (%)"),
+            ("slippage_pct", "Simulated slippage per side (%)"),
+            ("max_spread_pct", "Maximum spread allowed for new entries (%)"),
         ]
-        for key, label, default in fields:
-            row = tk.Frame(panel, bg=PANEL); row.pack(fill="x", padx=16, pady=8)
-            tk.Label(row, text=label, bg=PANEL, fg=TEXT, width=42, anchor="w", font=("TkDefaultFont", 9)).pack(side="left")
-            var = tk.StringVar(value=str(getattr(self.account, key))); self.setting_vars[key] = var
-            ent = tk.Entry(row, textvariable=var, bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat", width=12)
-            ent.pack(side="left", padx=10, ipady=5)
-        self._button(panel, "Save simulator settings", self.save_settings, primary=True).pack(anchor="w", padx=16, pady=14)
-        info = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); info.pack(fill="x", pady=14)
-        tk.Label(info, text="DATA & SAFETY", bg=PANEL, fg=CYAN, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=16, pady=(13,7))
-        safety = ("• Market data: Kraken public Spot REST API (no account or API key).\n"
-                  "• Pair: BTC/EUR only. Long-only paper simulation; no leverage, shorts, withdrawals or real orders.\n"
-                  "• Bot state is saved locally in ~/.local/share/kingseal-btc-paperlab/state.json.\n"
-                  "• The bot always restarts paused. It will not auto-resume after you close the app.\n"
-                  "• No AI provider is used. Signals are transparent rules, not a trained model.")
-        tk.Label(info, text=safety, bg=PANEL, fg=MUTED, justify="left", anchor="w", font=("TkDefaultFont", 9)).pack(fill="x", padx=16, pady=(0,14))
-        updater = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); updater.pack(fill="x", pady=(0,12))
-        tk.Label(updater, text=f"APPLICATION UPDATER  ·  INSTALLED VERSION {APP_VERSION}", bg=PANEL, fg=CYAN, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=16, pady=(12,5))
-        tk.Label(updater, text="Connect this app to a public GitHub repository that publishes release ZIPs. GitHub's SHA-256 asset digest is checked before files are replaced.", bg=PANEL, fg=MUTED, wraplength=850, justify="left", font=("TkDefaultFont", 9)).pack(anchor="w", padx=16, pady=(0,8))
-        repo_row = tk.Frame(updater, bg=PANEL); repo_row.pack(fill="x", padx=16, pady=(0,8))
-        tk.Label(repo_row, text="GitHub repository (owner/name)", bg=PANEL, fg=TEXT, width=30, anchor="w").pack(side="left")
-        self.update_repo_var = tk.StringVar(value=self.update_repo)
-        tk.Entry(repo_row, textvariable=self.update_repo_var, bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat", width=34).pack(side="left", padx=8, ipady=5)
-        self.update_status_label = tk.Label(updater, text="Update source not configured." if not self.update_repo else "Update source saved.", bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8))
-        self.update_status_label.pack(anchor="w", padx=16, pady=(0,8))
-        update_buttons = tk.Frame(updater, bg=PANEL); update_buttons.pack(anchor="w", padx=16, pady=(0,12))
-        self._button(update_buttons, "Save source + check", self.save_update_source_and_check, primary=True).pack(side="left", padx=(0,8))
-        self._button(update_buttons, "Check again", self.check_updates, compact=True).pack(side="left")
-        self._button(page, "Open Kraken API documentation ↗", lambda: webbrowser.open("https://docs.kraken.com/api/" )).pack(anchor="w")
+        for key, label in fields:
+            row = tk.Frame(risk_panel, bg=PANEL)
+            row.pack(fill="x", padx=18, pady=7)
+            tk.Label(row, text=label, bg=PANEL, fg=TEXT, width=43, anchor="w",
+                     font=("TkDefaultFont", 9)).pack(side="left")
+            var = tk.StringVar(value=str(getattr(self.account, key)))
+            self.setting_vars[key] = var
+            ent = tk.Entry(row, textvariable=var, bg=PANEL2, fg=TEXT, insertbackground=TEXT,
+                           relief="flat", width=13, highlightthickness=1,
+                           highlightbackground=BORDER, highlightcolor=CYAN)
+            ent.pack(side="left", padx=10, ipady=6)
+        self._button(risk_panel, "Save simulator settings", self.save_settings,
+                     primary=True).pack(anchor="w", padx=18, pady=(10, 16))
+
+        info = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        info.pack(fill="x", pady=(0, 14))
+        tk.Label(info, text="DATA, PRIVACY & SAFETY", bg=PANEL, fg=CYAN,
+                 font=("TkDefaultFont", 10, "bold")).pack(anchor="w", padx=18, pady=(15, 7))
+        safety = (
+            "• Market data: public Kraken Spot REST endpoints; no exchange API key or account.\n"
+            "• BTC/EUR only. Long-only paper simulation: no leverage, shorts, withdrawals or real orders.\n"
+            "• Your virtual balance and trades stay locally in ~/.local/share/kingseal-btc-paperlab/.\n"
+            "• The bot always restarts paused and pauses on invalid or unavailable market data.\n"
+            "• Strategy: EMA crossover + EMA trend + RSI + ADX + MACD + ATR + candle/volume filters.\n"
+            "• This is a deterministic rule engine, not a trained language model or a guarantee of profit."
+        )
+        tk.Label(info, text=safety, bg=PANEL, fg=MUTED, justify="left", anchor="w",
+                 font=("TkDefaultFont", 9)).pack(fill="x", padx=18, pady=(0, 15))
+        self._button(page, "Open Kraken API documentation ↗",
+                     lambda: webbrowser.open("https://docs.kraken.com/api/")).pack(anchor="w", pady=(0, 18))
+
+    def open_update_releases(self) -> None:
+        repo = self.update_repo_var.get().strip() if hasattr(self, "update_repo_var") else self.update_repo
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            repo = DEFAULT_UPDATE_REPO
+        webbrowser.open(f"https://github.com/{repo}/releases")
 
     def show_page(self, name: str) -> None:
         self.current_page = name
-        for p in self.pages.values(): p.pack_forget()
-        self.pages[name].pack(fill="both", expand=True)
+        for page in self.pages.values():
+            page.pack_forget()
+        self.pages[name].pack(fill="both", expand=True, padx=2, pady=2)
         self.page_title.config(text=name)
-        for n,b in self.nav_buttons.items():
-            b.configure(bg="#132b45" if n == name else "#0a1220", fg=CYAN if n == name else MUTED)
+        for nav_name, button in self.nav_buttons.items():
+            active = nav_name == name
+            button.configure(bg="#173653" if active else "#0c1928",
+                             fg=CYAN if active else MUTED,
+                             highlightbackground="#3e759f" if active else "#172b40")
+        self.content_canvas.yview_moveto(0.0)
+        self.after_idle(self._sync_scroll_region)
         self.refresh_header()
-        if name == "Paper Trader": self.update_paper_page()
+        if name == "Paper Trader":
+            self.update_paper_page()
 
     def refresh_header(self) -> None:
         if self.feed_status == "LIVE":
@@ -1078,8 +1327,6 @@ class App(tk.Tk):
     def periodic_refresh(self) -> None:
         self.refresh_market()
         self.after(POLL_SECONDS * 1000, self.periodic_refresh)
-        self.after(3500, self.check_updates_silent)
-        self.after(6 * 60 * 60 * 1000, self.periodic_update_check)
 
     def refresh_market(self) -> None:
         if self.fetching: return
@@ -1141,11 +1388,20 @@ class App(tk.Tk):
         self.signal_value.config(text=sig, fg=GREEN if sig == "BUY SETUP" else RED if sig == "DEFENSIVE" else AMBER)
         self.signal_reason.config(text=why)
         i = len(self.candles)-1
-        for key, val in [("EMA 12", self.ind["ema12"][i]), ("EMA 26", self.ind["ema26"][i]), ("EMA 50", self.ind["ema50"][i]), ("RSI 14", strength), ("ATR 14", self.ind["atr14"][i]), ("ATR %", self.ind["atr14"][i]/price*100 if price else 0)]:
-            self.metric_labels[key].config(text=f"{val:,.2f}" if key not in ("RSI 14","ATR %") else f"{val:.1f}{'%' if key == 'ATR %' else ''}")
+        indicator_rows = [
+            ("EMA 12", self.ind["ema12"][i]), ("EMA 26", self.ind["ema26"][i]),
+            ("EMA 50", self.ind["ema50"][i]), ("RSI 14", strength),
+            ("ATR 14", self.ind["atr14"][i]), ("ATR %", self.ind["atr14"][i] / price * 100 if price else 0),
+            ("ADX 14", self.ind["adx14"][i]), ("MACD hist", self.ind["macd_hist"][i]),
+        ]
+        for key, val in indicator_rows:
+            formatted = f"{val:.1f}%" if key == "ATR %" else f"{val:.2f}"
+            self.metric_labels[key].config(text=formatted)
         risk_lines = []
         atr_pct = self.ind["atr14"][i] / price * 100 if price else 0
         if atr_pct > 3: risk_lines.append(f"High short-term volatility: ATR is {atr_pct:.2f}% of price.")
+        if self.ind["adx14"][i] < 18: risk_lines.append(f"Trend strength is weak: ADX {self.ind['adx14'][i]:.1f} (entry threshold 18).")
+        if self.ind["macd_hist"][i] <= 0: risk_lines.append("MACD histogram is not positive: bullish momentum confirmation is absent.")
         if self.account.daily_limit_hit(bid if self.ticker else None): risk_lines.append("Daily mark-to-market equity-loss limit reached: entries disabled.")
         if self.account.trades_today() >= self.account.max_trades_per_day: risk_lines.append("Daily trade-count cap reached.")
         if self.account.consecutive_losses >= self.account.max_consecutive_losses: risk_lines.append("Consecutive-loss circuit breaker active.")
@@ -1299,7 +1555,7 @@ class App(tk.Tk):
             ver = release["version"]
             self.update_banner_label.config(text=f"THIS APP IS AN OLDER VERSION. PLEASE UPDATE. · v{ver} AVAILABLE")
             self.update_banner_button.config(text=f"Update to v{ver}")
-            self.update_banner.pack(fill="x", padx=22, pady=(0,5), before=self.content)
+            self.update_banner.pack(fill="x", padx=24, pady=(0,7), before=self.content_view)
             status = f"Update available: v{ver}. The downloaded archive's SHA-256 digest will be verified before installation."
             if not silent:
                 messagebox.showinfo("Update available", f"KingSeal BTC PaperLab v{ver} is available. The bot will be paused before updating.")

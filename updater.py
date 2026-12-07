@@ -30,10 +30,10 @@ APP_ASSET_NAME = "KingSeal_BTC_PaperLab.zip"
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 MAX_UNPACKED_BYTES = 5 * 1024 * 1024
 UPDATABLE_FILES = {
-    "main.py", "updater.py", "run.sh", "install_desktop.sh", "README.md", "VERSION", "release.sh",
+    "main.py", "updater.py", "run.sh", "install_desktop.sh", "README.md", "VERSION", "release.sh", "kingseal-btc-paperlab.png",
 }
 REQUIRED_FILES = {"main.py", "updater.py", "run.sh", "install_desktop.sh", "README.md", "VERSION"}
-USER_AGENT = "KingSeal-BTC-PaperLab-Updater/1.1.1"
+USER_AGENT = "KingSeal-BTC-PaperLab-Updater/1.2.0"
 
 
 def validate_repo(repo: str) -> tuple[str, str]:
