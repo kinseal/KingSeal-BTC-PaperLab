@@ -1,0 +1,1615 @@
+#!/usr/bin/env python3
+"""KingSeal BTC PaperLab — lightweight, API-key-free BTC/EUR paper trading lab.
+
+Uses public Kraken market data only. It cannot place real orders.
+Standard library only (Tkinter required for the GUI).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+APP_NAME = "KingSeal BTC PaperLab"
+APP_VERSION = "1.1.1"
+STATE_SCHEMA_VERSION = 2
+UPDATE_ASSET_NAME = "KingSeal_BTC_PaperLab.zip"
+API_BASE = "https://api.kraken.com/0/public"
+PAIR = "XBTEUR"
+POLL_SECONDS = 30
+DEFAULT_INTERVAL = 60
+STARTING_BALANCE = 1000.0
+# Kraken asks public REST market-data clients to stay at or below one request/second.
+_KRAKEN_REQUEST_LOCK = threading.Lock()
+_KRAKEN_LAST_REQUEST_AT = 0.0
+_KRAKEN_MIN_REQUEST_GAP_SECONDS = 1.05
+
+BG = "#080d16"
+PANEL = "#101a29"
+PANEL2 = "#0c1421"
+BORDER = "#1c2b40"
+TEXT = "#e7f0fb"
+MUTED = "#91a6bf"
+BLUE = "#62b6ff"
+CYAN = "#8ad8ff"
+GREEN = "#47d7a0"
+RED = "#ff7185"
+AMBER = "#ffc66d"
+
+DATA_DIR = Path.home() / ".local" / "share" / "kingseal-btc-paperlab"
+STATE_FILE = DATA_DIR / "state.json"
+APP_CONFIG_FILE = DATA_DIR / "config.json"
+
+INTERVALS = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}
+
+KNOWLEDGE = [
+    {
+        "category": "Market foundations", "title": "1. What the BTC/EUR market price means",
+        "body": "BTC/EUR is the price at which Bitcoin is currently traded against the euro on a particular venue. The displayed last-trade price is not a guaranteed price for your next order. The bid is what buyers currently offer; the ask is what sellers currently request. Their difference is the spread. Prices can differ slightly between exchanges because each venue has its own order book.",
+        "risk": "A chart price is an observation, not a promise that an order could have filled at exactly that price.",
+        "source": "Kraken public market-data examples", "url": "https://support.kraken.com/articles/360000919986-public-endpoint-examples-you-can-try-them-directly-in-a-web-browser-"
+    },
+    {
+        "category": "Market foundations", "title": "2. OHLCV candles: read the whole bar",
+        "body": "Each candle contains Open, High, Low and Close (OHLC). Volume records how much traded during the interval. A green/up candle closes above its open; a red/down candle closes below. A candle's wick shows prices reached but not maintained by the close. This app plots real Kraken OHLC candles and volume, not generated chart data.",
+        "risk": "The newest candle may still be forming. This app excludes the last possibly incomplete Kraken candle from its closed-candle signal calculations.",
+        "source": "Kraken historical OHLCVT data guide", "url": "https://support.kraken.com/articles/360047124832-downloadable-historical-ohlcvt-market-data"
+    },
+    {
+        "category": "Trend tools", "title": "3. Exponential moving averages (EMA)",
+        "body": "An EMA smooths prices while giving more weight to recent observations. A fast EMA reacts sooner than a slow EMA. A fast EMA above a slow EMA can describe an upward trend; the reverse can describe a downward trend. This app observes EMA 12, EMA 26 and EMA 50 as context, not as a guaranteed prediction.",
+        "risk": "Moving averages lag. In sideways markets they can repeatedly switch direction and create losing trades after fees.",
+        "source": "Fidelity — Exponential Moving Average (EMA)", "url": "https://www.fidelity.com/learning-center/trading-investing/technical-analysis/technical-indicator-guide/ema"
+    },
+    {
+        "category": "Momentum tools", "title": "4. Relative Strength Index (RSI)",
+        "body": "RSI compares average recent upward and downward price changes on a 0–100 scale. Traders often watch levels such as 30 and 70, but those are not automatic buy/sell instructions. In a strong trend RSI can remain high or low for a long time. PaperLab uses RSI as a filter alongside trend, never as a standalone signal.",
+        "risk": "An RSI reading can stay overbought while price keeps rising, or oversold while price keeps falling.",
+        "source": "Fidelity — Relative Strength Index (RSI)", "url": "https://www.fidelity.com/learning-center/trading-investing/technical-analysis/technical-indicator-guide/RSI"
+    },
+    {
+        "category": "Volatility", "title": "5. Average True Range (ATR)",
+        "body": "ATR estimates recent price movement, including gaps between candles. It measures volatility, not direction. A larger ATR means price has recently moved more per candle. PaperLab uses ATR to scale a simulated protective stop and position size, so risk is not based on a fixed euro distance in every market regime.",
+        "risk": "A stop based on ATR can still be passed during a fast move. In real markets the fill can be worse than the stop level.",
+        "source": "Fidelity — Average True Range (ATR)", "url": "https://www.fidelity.com/learning-center/trading-investing/technical-analysis/technical-indicator-guide/atr"
+    },
+    {
+        "category": "Risk management", "title": "6. Position sizing: decide the loss before the trade",
+        "body": "Position sizing starts with a maximum planned loss, then relates that amount to the distance between entry and stop. PaperLab's default model risks at most 0.25% of virtual equity per position and caps the position's notional value at 15% of equity. These are conservative simulator settings, not a recommended real-money allocation.",
+        "risk": "The planned risk is not a guaranteed maximum loss. Gaps, slippage, data outages and software faults can make actual execution worse.",
+        "source": "KingSeal BTC PaperLab risk model", "url": "https://www.afm.nl/nl-nl/consumenten/themas/crypto/risicos-van-crypto"
+    },
+    {
+        "category": "Risk management", "title": "7. Stop-loss orders are not magic protection",
+        "body": "A stop is a rule to exit when price reaches a threshold. A stop-market order generally prioritizes execution after triggering, not the exact stop price. In volatile conditions the fill may be materially different. PaperLab models stop exits on historical candle data and deliberately treats ambiguous bars conservatively.",
+        "risk": "A stop can trigger on a short-lived spike, and the next available price can be far from the stop.",
+        "source": "FINRA Regulatory Notice 16-19", "url": "https://www.finra.org/rules-guidance/notices/16-19"
+    },
+    {
+        "category": "Trading costs", "title": "8. Fees, spread and slippage",
+        "body": "A strategy must overcome trading costs before it has a net profit. Fees apply to buys and sells; spread is the gap between bid and ask; slippage is the difference between the assumed price and the actual fill. PaperLab subtracts a configurable simulated fee and slippage on both sides of each trade. The defaults are estimates, not a quote from an exchange account.",
+        "risk": "A strategy that looks profitable before costs may lose after fees and slippage, especially when it trades frequently.",
+        "source": "Kraken API / market data documentation", "url": "https://docs.kraken.com/api/"
+    },
+    {
+        "category": "Testing", "title": "9. Backtesting without fooling yourself",
+        "body": "A backtest applies a defined rule set to historical candles. It can reveal how that rule behaved on the selected sample, but it does not predict future results. Use chronological data, include costs, avoid using future information, and test multiple market regimes. PaperLab's backtest is a simplified candle-level simulation; it is not an exchange execution simulator.",
+        "risk": "Historical performance can be unrepresentative. Candle-only data cannot reconstruct queue position, exact intrabar order or all market impact.",
+        "source": "SBAI — Framework to assess backtesting results", "url": "https://www.sbai.org/static/a7fc0b57-9c84-4b72-adae25e4bfae1be2/ARP-Backtesting.pdf"
+    },
+    {
+        "category": "Testing", "title": "10. Overfitting and curve fitting",
+        "body": "Overfitting happens when parameters are tuned to fit past data so closely that the strategy fails on new data. Testing many indicators and thresholds until one looks excellent creates false confidence. Keep the strategy simple, record every change, and evaluate it on later data that was not used to design it.",
+        "risk": "A very impressive historical result may be a symptom of overfitting rather than a durable edge.",
+        "source": "PaperLab educational note on overfitting", "url": "https://www.fidelity.com/learning-center/trading-investing/technical-analysis/technical-indicator-guide/overview"
+    },
+    {
+        "category": "Market risks", "title": "11. Bitcoin volatility and drawdowns",
+        "body": "Bitcoin prices can move sharply in either direction. A drawdown is the decline from an equity peak to a later trough. A strategy may have many small wins and still suffer a large drawdown. PaperLab tracks equity and peak-to-trough drawdown to make this visible.",
+        "risk": "EU and Dutch regulators warn that crypto-assets can be highly volatile and consumers can lose some or all of the money invested.",
+        "source": "AFM — Risico's van crypto", "url": "https://www.afm.nl/nl-nl/consumenten/themas/crypto/risicos-van-crypto"
+    },
+    {
+        "category": "Market risks", "title": "12. Liquidity and execution risk",
+        "body": "Liquidity describes how much can be traded without moving the price too much. A liquid market can still become disorderly during sudden events. A last-traded price does not show the full order book or guarantee that a large order could be filled there. PaperLab uses public ticker and candle information and does not model full order-book depth.",
+        "risk": "The simulator can be more optimistic than a real order during fast markets or thin liquidity.",
+        "source": "CFTC — Understand the Risks of Virtual Currency Trading", "url": "https://www.cftc.gov/LearnAndProtect/AdvisoriesAndArticles/understand_risks_of_virtual_currency.html"
+    },
+    {
+        "category": "Market risks", "title": "13. News, rumours and manipulation",
+        "body": "Social posts, rumours and influencer promotions can be incomplete or misleading. A price spike is not proof of reliable information. This version of PaperLab intentionally does not scrape social media or treat headlines as trading signals; it only analyzes exchange market data and its built-in educational sources.",
+        "risk": "Do not buy because of a sudden online tip or a promise of guaranteed returns. Pump-and-dump schemes can leave late buyers with losses.",
+        "source": "CFTC — Beware Virtual Currency Pump-and-Dump Schemes", "url": "https://www.cftc.gov/LearnAndProtect/AdvisoriesAndArticles/beware_virtual_currency_pump_dump.html"
+    },
+    {
+        "category": "Bot operations", "title": "14. Data outages and stale prices",
+        "body": "An automated system depends on timely and correct data. API downtime, network loss, rate limits, malformed responses or a frozen interface can invalidate a signal. PaperLab labels the feed status and timestamp, retains previous data only as a display fallback, and blocks new simulated orders when data is stale.",
+        "risk": "A stale display must never be treated as a current market price. Public endpoints also have rate limits.",
+        "source": "Kraken API rate limits", "url": "https://support.kraken.com/articles/206548367-what-are-the-api-rate-limits-"
+    },
+    {
+        "category": "Bot operations", "title": "15. API keys and account security",
+        "body": "Public market data does not require an exchange API key. Account balances and order placement are private operations and require authentication. This app deliberately implements no authenticated endpoints and has no code path for placing real orders. Never paste exchange secrets into an unknown program.",
+        "risk": "A leaked trading key can expose account functions. This app does not need or request keys, passwords or seed phrases.",
+        "source": "Kraken public endpoint examples", "url": "https://support.kraken.com/articles/360000919986-public-endpoint-examples-you-can-try-them-directly-in-a-web-browser-"
+    },
+    {
+        "category": "Trading psychology", "title": "16. FOMO, revenge trading and discipline",
+        "body": "FOMO is fear of missing out and can lead to chasing a move after much of it has already happened. Revenge trading means increasing risk to recover a loss. A rules-based system should wait for predefined conditions and record every decision. PaperLab logs why it entered, exited or skipped a trade.",
+        "risk": "Automation can repeat a bad rule faster; it does not remove emotional or design mistakes from the person who configured it.",
+        "source": "AFM — Crypto risks", "url": "https://www.afm.nl/nl-nl/consumenten/themas/crypto"
+    },
+    {
+        "category": "Limitations", "title": "17. What this bot can and cannot know",
+        "body": "This application is a transparent rule-based trading simulator, not a trained large language model. It has no hidden knowledge of future prices, private order flow, breaking news or exchange account state. Its built-in library is a curated set of learning notes and regulator/exchange references, not one million articles. It uses indicators calculated from real BTC/EUR candles.",
+        "risk": "Signals are hypotheses, not financial advice or promises. A strategy may stop working as market conditions change.",
+        "source": "AFM and ESMA crypto-asset warnings", "url": "https://www.esma.europa.eu/press-news/esma-news/eu-supervisory-authorities-warn-consumers-risks-and-limited-protection-certain"
+    },
+    {
+        "category": "Risk management", "title": "18. Daily loss limits and emergency stops",
+        "body": "PaperLab measures daily equity loss using realized and unrealized P/L. At the 1% default threshold it pauses new entries and attempts to close an open virtual position on the next valid quote. The daily circuit is not a guaranteed maximum-loss boundary.",
+        "risk": "A daily limit is a guardrail, not a guarantee that losses cannot exceed the limit.",
+        "source": "KingSeal BTC PaperLab risk model", "url": "https://www.afm.nl/nl-nl/consumenten/themas/crypto/risicos-van-crypto"
+    },
+]
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def fmt_eur(value: float) -> str:
+    return f"€{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def fmt_pct(value: float) -> str:
+    return f"{value:+.2f}%"
+
+
+def load_app_config() -> dict[str, Any]:
+    try:
+        data = json.loads(APP_CONFIG_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_app_config(data: dict[str, Any]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = APP_CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(APP_CONFIG_FILE)
+
+
+def finite_positive(value: Any) -> bool:
+    try:
+        return math.isfinite(float(value)) and float(value) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def request_json(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    query = urllib.parse.urlencode(params or {})
+    url = f"{API_BASE}/{path}" + (f"?{query}" if query else "")
+    req = urllib.request.Request(url, headers={"User-Agent": "KingSeal-BTC-PaperLab/1.1.1"})
+    global _KRAKEN_LAST_REQUEST_AT
+    # Serialize every public REST request (ticker, OHLC and backtest) and leave
+    # a conservative gap so rapid UI actions cannot accidentally flood Kraken.
+    with _KRAKEN_REQUEST_LOCK:
+        now = time.monotonic()
+        wait = _KRAKEN_MIN_REQUEST_GAP_SECONDS - (now - _KRAKEN_LAST_REQUEST_AT)
+        if wait > 0:
+            time.sleep(wait)
+        with urllib.request.urlopen(req, timeout=12) as response:
+            raw = response.read()
+        _KRAKEN_LAST_REQUEST_AT = time.monotonic()
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("Kraken returned malformed JSON.")
+    if data.get("error"):
+        errors = data["error"] if isinstance(data["error"], list) else [str(data["error"])]
+        raise RuntimeError("Kraken: " + "; ".join(map(str, errors)))
+    result = data.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError("Kraken response has no valid result object.")
+    return result
+
+
+def fetch_market(interval: int) -> tuple[dict[str, Any], list[dict[str, float]]]:
+    ticker_result = request_json("Ticker", {"pair": PAIR})
+    if not ticker_result:
+        raise RuntimeError("Kraken returned no BTC/EUR ticker.")
+    ticker = next(iter(ticker_result.values()))
+    if not isinstance(ticker, dict):
+        raise RuntimeError("Kraken returned a malformed BTC/EUR ticker.")
+    for field in ("c", "b", "a"):
+        values = ticker.get(field)
+        if not isinstance(values, (list, tuple)) or not values or not finite_positive(values[0]):
+            raise RuntimeError(f"Kraken ticker field {field!r} is missing or invalid.")
+    last, bid, ask = (float(ticker[k][0]) for k in ("c", "b", "a"))
+    if bid > ask or ask < last * 0.5 or bid > last * 1.5:
+        raise RuntimeError("Kraken returned an inconsistent BTC/EUR quote.")
+
+    ohlc_result = request_json("OHLC", {"pair": PAIR, "interval": interval})
+    keys = [k for k in ohlc_result if k != "last"]
+    if not keys:
+        raise RuntimeError("Kraken returned no OHLC series for BTC/EUR.")
+    raw = ohlc_result[keys[0]]
+    if not isinstance(raw, list) or len(raw) < 2:
+        raise RuntimeError("Kraken returned an incomplete OHLC series.")
+    candles: list[dict[str, float]] = []
+    # Kraken's final OHLC row is the currently-forming candle; do not use it for closed-bar signals.
+    for row in raw[:-1]:
+        if not isinstance(row, (list, tuple)) or len(row) < 7:
+            raise RuntimeError("Kraken returned a malformed OHLC candle.")
+        candle = {
+            "time": float(row[0]), "open": float(row[1]), "high": float(row[2]),
+            "low": float(row[3]), "close": float(row[4]), "volume": float(row[6])
+        }
+        values = list(candle.values())
+        if not all(math.isfinite(x) for x in values):
+            raise RuntimeError("Kraken returned a non-finite OHLC value.")
+        if min(candle["open"], candle["high"], candle["low"], candle["close"]) <= 0 or candle["volume"] < 0:
+            raise RuntimeError("Kraken returned an impossible OHLCV value.")
+        if candle["high"] < max(candle["open"], candle["close"], candle["low"]) or candle["low"] > min(candle["open"], candle["close"], candle["high"]):
+            raise RuntimeError("Kraken returned inconsistent candle high/low values.")
+        if candles and candle["time"] <= candles[-1]["time"]:
+            raise RuntimeError("Kraken OHLC timestamps are not strictly increasing.")
+        candles.append(candle)
+    if len(candles) < 101:
+        raise RuntimeError(f"Not enough closed candles returned ({len(candles)}); at least 101 are required.")
+    return ticker, candles
+
+
+def ema(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    alpha = 2.0 / (period + 1.0)
+    result = [values[0]]
+    for value in values[1:]:
+        result.append(alpha * value + (1 - alpha) * result[-1])
+    return result
+
+
+def rsi(values: list[float], period: int = 14) -> list[float]:
+    if not values:
+        return []
+    out = [50.0] * len(values)
+    if len(values) <= period:
+        return out
+    gains, losses = [], []
+    for i in range(1, len(values)):
+        change = values[i] - values[i - 1]
+        gains.append(max(change, 0.0)); losses.append(max(-change, 0.0))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    out[period] = 100.0 if avg_loss == 0 else 100 - 100 / (1 + avg_gain / avg_loss)
+    for i in range(period + 1, len(values)):
+        gain = gains[i - 1]; loss = losses[i - 1]
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+        out[i] = 100.0 if avg_loss == 0 else 100 - 100 / (1 + avg_gain / avg_loss)
+    return out
+
+
+def atr(candles: list[dict[str, float]], period: int = 14) -> list[float]:
+    if not candles:
+        return []
+    tr = [candles[0]["high"] - candles[0]["low"]]
+    for i in range(1, len(candles)):
+        c, p = candles[i], candles[i - 1]["close"]
+        tr.append(max(c["high"] - c["low"], abs(c["high"] - p), abs(c["low"] - p)))
+    out = [tr[0]] * len(tr)
+    if len(tr) > period:
+        out[period - 1] = sum(tr[:period]) / period
+        for i in range(period, len(tr)):
+            out[i] = (out[i - 1] * (period - 1) + tr[i]) / period
+    return out
+
+
+def calculate_indicators(candles: list[dict[str, float]]) -> dict[str, list[float]]:
+    closes = [c["close"] for c in candles]
+    return {"ema12": ema(closes, 12), "ema26": ema(closes, 26), "ema50": ema(closes, 50),
+            "rsi14": rsi(closes, 14), "atr14": atr(candles, 14)}
+
+
+def entry_setup_at(candles: list[dict[str, float]], ind: dict[str, list[float]], i: int) -> tuple[bool, str]:
+    """One-shot bullish EMA cross, confirmed by trend, momentum and volatility.
+
+    All inputs are closed candles at or before i. This deliberately avoids the old
+    persistent BUY BIAS behaviour that could repeatedly re-enter a still-active trend.
+    """
+    if i < 100:
+        return False, "Waiting for 100 closed candles to warm up trend indicators."
+    prev_fast, fast = ind["ema12"][i - 1], ind["ema12"][i]
+    prev_slow, slow = ind["ema26"][i - 1], ind["ema26"][i]
+    trend = ind["ema50"][i]
+    price = candles[i]["close"]
+    rsi_value = ind["rsi14"][i]
+    atr_value = ind["atr14"][i]
+    atr_pct = atr_value / price * 100 if price > 0 else 0.0
+    ema50_rising = trend > ind["ema50"][i - 5]
+    volume_window = [c["volume"] for c in candles[max(0, i - 20):i]]
+    avg_volume = sum(volume_window) / len(volume_window) if volume_window else 0.0
+    volume_ok = avg_volume <= 0 or candles[i]["volume"] >= avg_volume * 0.65
+    crossed_up = prev_fast <= prev_slow and fast > slow
+    filters = [
+        (crossed_up, "No fresh EMA 12/26 bullish crossover."),
+        (price > trend and slow > ind["ema50"][i], "Trend is not aligned above EMA 50."),
+        (ema50_rising, "EMA 50 is not rising."),
+        (50.0 <= rsi_value <= 66.0, "RSI is outside the 50–66 entry band."),
+        (0.28 <= atr_pct <= 3.0, "Volatility is too low or too high for the cost-aware stop/target model."),
+        (atr_value * 3.5 >= max(atr_value * 2.5, price * 0.008) * 1.2,
+         "Potential target is too small relative to the protective stop."),
+        (volume_ok, "Volume is weak versus its recent average."),
+    ]
+    failed = [reason for ok, reason in filters if not ok]
+    if failed:
+        return False, failed[0]
+    return True, (
+        "Fresh bullish EMA 12/26 crossover with EMA 50 trend alignment, rising trend, "
+        "RSI confirmation, acceptable ATR% and volume. This is a rule-based setup, not a forecast."
+    )
+
+
+def strategy_signal(candles: list[dict[str, float]], ind: dict[str, list[float]]) -> tuple[str, str, float]:
+    i = len(candles) - 1
+    if i < 100:
+        return "WAIT", "Need at least 100 closed candles before evaluating the strategy.", 50.0
+    price = candles[i]["close"]
+    fast, slow, trend = ind["ema12"][i], ind["ema26"][i], ind["ema50"][i]
+    strength = ind["rsi14"][i]
+    setup, reason = entry_setup_at(candles, ind, i)
+    if setup:
+        return "BUY SETUP", reason, strength
+    if price < trend or fast < slow:
+        return "DEFENSIVE", "Trend structure is weak. No new long entry is allowed.", strength
+    if strength > 70:
+        return "HOT / WAIT", "Momentum is extended; the bot will not chase price.", strength
+    if strength < 40:
+        return "WEAK / WAIT", "Momentum is weak; oversold conditions are not a buy signal.", strength
+    return "WAIT / NO CROSS", reason, strength
+
+
+class PaperAccount:
+    """Persistent BTC-only simulator account with strict entry/exit guardrails."""
+
+    def __init__(self) -> None:
+        self.initial = STARTING_BALANCE
+        self.cash = STARTING_BALANCE
+        self.position: dict[str, Any] | None = None
+        self.trades: list[dict[str, Any]] = []
+        self.bot_running = False
+        self.max_risk_pct = 0.25
+        self.max_position_pct = 15.0
+        self.daily_loss_pct = 1.0
+        self.fee_pct = 0.26
+        self.slippage_pct = 0.05
+        self.max_spread_pct = 0.15
+        self.cooldown_candles = 8
+        self.max_trades_per_day = 3
+        self.max_consecutive_losses = 2
+        self.last_processed_candle = 0.0
+        self.last_exit_candle = 0.0
+        self.consecutive_losses = 0
+        self.daily_start_date = datetime.now().astimezone().date().isoformat()
+        self.daily_start_equity = STARTING_BALANCE
+        self.load()
+
+    def load(self) -> None:
+        if not STATE_FILE.exists():
+            return
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("State file root is not an object")
+            schema = int(d.get("schema_version", 1))
+            self.initial = float(d.get("initial", STARTING_BALANCE))
+            self.cash = float(d.get("cash", self.initial))
+            self.position = d.get("position") if isinstance(d.get("position"), dict) else None
+            raw_trades = d.get("trades", [])
+            self.trades = [trade for trade in raw_trades[-500:] if isinstance(trade, dict)] if isinstance(raw_trades, list) else []
+            self.bot_running = False  # Always restart paused for safety.
+            self.max_risk_pct = float(d.get("max_risk_pct", self.max_risk_pct))
+            self.max_position_pct = float(d.get("max_position_pct", self.max_position_pct))
+            self.daily_loss_pct = float(d.get("daily_loss_pct", self.daily_loss_pct))
+            self.fee_pct = float(d.get("fee_pct", self.fee_pct))
+            self.slippage_pct = float(d.get("slippage_pct", self.slippage_pct))
+            self.max_spread_pct = float(d.get("max_spread_pct", self.max_spread_pct))
+            self.last_processed_candle = float(d.get("last_processed_candle", 0))
+            self.last_exit_candle = float(d.get("last_exit_candle", 0))
+            self.consecutive_losses = int(d.get("consecutive_losses", 0))
+            self.daily_start_date = str(d.get("daily_start_date", self.daily_start_date))
+            self.daily_start_equity = float(d.get("daily_start_equity", self.cash))
+            # Migrate old defaults while preserving the previous virtual balance and history.
+            if schema < STATE_SCHEMA_VERSION:
+                self.max_risk_pct = min(self.max_risk_pct, 0.25)
+                self.max_position_pct = min(self.max_position_pct, 15.0)
+                self.daily_loss_pct = min(self.daily_loss_pct, 1.0)
+                self.max_spread_pct = min(self.max_spread_pct, 0.15)
+                today = datetime.now().astimezone().date().isoformat()
+                if "daily_start_date" not in d or "daily_start_equity" not in d:
+                    mark = float(self.position.get("last_price", self.position["entry"])) if self.position else 0.0
+                    current_equity = self.cash + (float(self.position["qty"]) * mark if self.position else 0.0)
+                    today_realized = sum(float(t.get("pnl", 0.0)) for t in self.trades
+                                         if str(t.get("time", ""))[:10] == today)
+                    open_unrealized = 0.0
+                    if self.position:
+                        open_unrealized = (float(self.position["qty"]) * mark
+                                            - float(self.position["qty"]) * float(self.position["entry"])
+                                            - float(self.position.get("entry_fee", 0.0)))
+                    self.daily_start_date = today
+                    self.daily_start_equity = max(1.0, current_equity - today_realized - open_unrealized)
+                if "consecutive_losses" not in d:
+                    streak = 0
+                    for trade in reversed(self.trades):
+                        pnl_value = float(trade.get("pnl", 0.0))
+                        if pnl_value < 0:
+                            streak += 1
+                        else:
+                            break
+                    self.consecutive_losses = streak
+            numeric = [self.initial, self.cash, self.max_risk_pct, self.max_position_pct,
+                       self.daily_loss_pct, self.fee_pct, self.slippage_pct, self.max_spread_pct]
+            if not all(math.isfinite(x) for x in numeric) or self.initial <= 0 or self.cash < 0:
+                raise ValueError("Saved account has invalid numeric values")
+            if self.position and (not finite_positive(self.position.get("qty")) or not finite_positive(self.position.get("entry"))):
+                raise ValueError("Saved position is invalid")
+            self.save()
+        except Exception as exc:
+            # Keep the original file for recovery; never overwrite it with a fresh account silently.
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            try:
+                STATE_FILE.rename(STATE_FILE.with_name(f"state.corrupt-{stamp}.json"))
+            except OSError:
+                pass
+            self.load_error = str(exc)
+
+    def save(self) -> None:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            data = {
+                "schema_version": STATE_SCHEMA_VERSION,
+                "initial": self.initial, "cash": self.cash, "position": self.position,
+                "trades": self.trades[-500:], "max_risk_pct": self.max_risk_pct,
+                "max_position_pct": self.max_position_pct, "daily_loss_pct": self.daily_loss_pct,
+                "fee_pct": self.fee_pct, "slippage_pct": self.slippage_pct,
+                "max_spread_pct": self.max_spread_pct,
+                "last_processed_candle": self.last_processed_candle,
+                "last_exit_candle": self.last_exit_candle,
+                "consecutive_losses": self.consecutive_losses,
+                "daily_start_date": self.daily_start_date,
+                "daily_start_equity": self.daily_start_equity,
+            }
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp.replace(STATE_FILE)
+        except OSError:
+            # The in-memory simulator continues; the UI still shows current session metrics.
+            pass
+
+    def equity(self, price: float) -> float:
+        mark = price if finite_positive(price) else (float(self.position.get("last_price", self.position["entry"])) if self.position else 0.0)
+        return self.cash + (self.position["qty"] * mark if self.position else 0.0)
+
+    def _roll_daily_baseline(self, price: float | None = None) -> None:
+        today = datetime.now().astimezone().date().isoformat()
+        if self.daily_start_date != today:
+            mark = price if finite_positive(price) else (float(self.position["last_price"]) if self.position else 0.0)
+            self.daily_start_date = today
+            self.daily_start_equity = max(0.0, self.equity(mark))
+            self.consecutive_losses = 0
+            self.save()
+
+    def today_pnl(self, price: float | None = None) -> float:
+        self._roll_daily_baseline(price)
+        mark = price if finite_positive(price) else (float(self.position["last_price"]) if self.position else 0.0)
+        return self.equity(mark) - self.daily_start_equity
+
+    def daily_limit_hit(self, price: float | None = None) -> bool:
+        baseline = max(self.daily_start_equity, 1.0)
+        return self.today_pnl(price) <= -(baseline * self.daily_loss_pct / 100.0)
+
+    def trades_today(self) -> int:
+        today = datetime.now().astimezone().date().isoformat()
+        closed = sum(1 for t in self.trades if str(t.get("time", ""))[:10] == today)
+        opened_today = bool(self.position and str(self.position.get("opened", ""))[:10] == today)
+        return closed + (1 if opened_today else 0)
+
+    def cooldown_remaining(self, candles: list[dict[str, float]]) -> int:
+        if not self.last_exit_candle or len(candles) < 2:
+            return 0
+        interval = max(1.0, candles[-1]["time"] - candles[-2]["time"])
+        elapsed = max(0.0, candles[-1]["time"] - self.last_exit_candle)
+        return max(0, self.cooldown_candles - int(elapsed // interval))
+
+    def open_position(self, price: float, atr_value: float, reason: str, spread_pct: float = 0.0,
+                      candle_time: float = 0.0) -> str:
+        if self.position:
+            return "No entry: a virtual BTC position is already open."
+        if not finite_positive(price) or not finite_positive(atr_value):
+            return "No entry: invalid quote or volatility data."
+        if not math.isfinite(spread_pct) or spread_pct < 0 or spread_pct > self.max_spread_pct:
+            return f"No entry: spread {spread_pct:.3f}% exceeds the {self.max_spread_pct:.3f}% safety limit."
+        if self.daily_limit_hit(price):
+            return "No entry: daily mark-to-market loss limit reached."
+        if self.trades_today() >= self.max_trades_per_day:
+            return f"No entry: daily trade limit ({self.max_trades_per_day}) reached."
+        if self.consecutive_losses >= self.max_consecutive_losses:
+            return "No entry: consecutive-loss circuit breaker is active."
+
+        equity = self.equity(price)
+        stop_distance = max(atr_value * 2.5, price * 0.008)
+        stop = price - stop_distance
+        if stop <= 0:
+            return "No entry: calculated stop price is invalid."
+        entry = price * (1 + self.slippage_pct / 100.0)
+        fee_rate = self.fee_pct / 100.0
+        slip_rate = self.slippage_pct / 100.0
+        risk_cash = equity * (self.max_risk_pct / 100.0)
+        # Include both-side fees and slippage in planned risk sizing.
+        spread_rate = spread_pct / 100.0
+        risk_per_btc = stop_distance + (entry + stop) * (fee_rate + slip_rate) + entry * spread_rate
+        estimated_round_trip_cost = price * (2.0 * (self.fee_pct + self.slippage_pct) + spread_pct) / 100.0
+        expected_target_distance = atr_value * 3.5
+        if expected_target_distance <= estimated_round_trip_cost * 1.25:
+            return "No entry: the ATR target is too small to clear estimated fees, slippage and spread."
+        if expected_target_distance < stop_distance * 1.2:
+            return "No entry: expected reward is too small relative to stop distance."
+        if risk_per_btc <= 0:
+            return "No entry: calculated risk per BTC is invalid."
+        qty_by_risk = risk_cash / risk_per_btc
+        qty_by_cap = (equity * (self.max_position_pct / 100.0)) / entry
+        qty_by_cash = self.cash / (entry * (1 + fee_rate)) if self.cash > 0 else 0.0
+        qty = min(qty_by_risk, qty_by_cap, qty_by_cash)
+        if not finite_positive(qty):
+            return "No entry: position size is zero or virtual cash is insufficient."
+        cost = qty * entry
+        entry_fee = cost * fee_rate
+        if cost + entry_fee > self.cash + 1e-8:
+            return "No entry: virtual cash check failed."
+        take = entry + atr_value * 3.5
+        self.cash -= cost + entry_fee
+        self.position = {
+            "qty": qty, "entry": entry, "stop": entry - stop_distance,
+            "initial_stop": entry - stop_distance, "take": take, "high": entry,
+            "entry_fee": entry_fee, "opened": now_iso(), "reason": reason,
+            "last_price": price, "signal_candle": candle_time,
+            "spread_pct_at_entry": spread_pct, "stop_distance": stop_distance,
+        }
+        self.save()
+        return f"Paper BUY {qty:.6f} BTC at {fmt_eur(entry)}; stop {fmt_eur(entry-stop_distance)}, target {fmt_eur(take)}."
+
+    def close_position(self, price: float, reason: str, candle_time: float = 0.0) -> str:
+        if not self.position:
+            return "No open paper position."
+        if not finite_positive(price):
+            return "Close blocked: no valid executable quote is available."
+        p = self.position
+        exit_price = max(0.0, price * (1 - self.slippage_pct / 100.0))
+        gross = p["qty"] * (exit_price - p["entry"])
+        exit_fee = p["qty"] * exit_price * self.fee_pct / 100.0
+        net = gross - exit_fee - p["entry_fee"]
+        self.cash += p["qty"] * exit_price - exit_fee
+        trade = {
+            "time": now_iso(), "side": "SELL", "qty": p["qty"],
+            "entry": p["entry"], "exit": exit_price, "pnl": net,
+            "gross_pnl": gross, "entry_fee": p["entry_fee"], "exit_fee": exit_fee,
+            "total_fees": p["entry_fee"] + exit_fee, "reason": reason,
+            "entry_reason": p.get("reason", ""), "opened": p.get("opened", ""),
+            "spread_pct_at_entry": p.get("spread_pct_at_entry", 0.0),
+            "exit_candle": candle_time or self.last_processed_candle,
+        }
+        self.trades.append(trade)
+        self.position = None
+        self.last_exit_candle = candle_time or self.last_processed_candle
+        if net < 0:
+            self.consecutive_losses += 1
+        else:
+            self.consecutive_losses = 0
+        self.save()
+        return f"Paper SELL at {fmt_eur(exit_price)} · net P/L {fmt_eur(net)} · {reason}."
+
+    def _check_daily_circuit_breaker(self, bid_price: float, candle_time: float) -> str | None:
+        if self.position and self.daily_limit_hit(bid_price):
+            msg = self.close_position(bid_price, "Daily equity-loss circuit breaker", candle_time)
+            self.bot_running = False
+            self.save()
+            return msg + " Bot paused automatically."
+        if self.daily_limit_hit(bid_price):
+            self.bot_running = False
+            self.save()
+            return "Daily mark-to-market loss limit reached. Bot paused automatically."
+        return None
+
+    def evaluate(self, price: float, candle: dict[str, float], ind: dict[str, list[float]],
+                 candles: list[dict[str, float]], bid: float | None = None,
+                 ask: float | None = None, spread_pct: float | None = None) -> str | None:
+        if not candles or not finite_positive(price):
+            return None
+        bid_price = bid if finite_positive(bid) else price
+        ask_price = ask if finite_positive(ask) else price
+        observed_spread = spread_pct if spread_pct is not None else max(0.0, (ask_price - bid_price) / price * 100.0)
+        candle_time = candles[-1]["time"]
+
+        # Mark-to-market and monitor stops on each fresh quote, without allowing duplicate entries.
+        if self.position:
+            self.position["last_price"] = bid_price
+            if bid_price <= self.position["stop"]:
+                msg = self.close_position(bid_price, "Live quote crossed protective stop", candle_time)
+                return msg
+            if bid_price >= self.position["take"]:
+                msg = self.close_position(bid_price, "Live quote crossed profit target", candle_time)
+                return msg
+            breaker = self._check_daily_circuit_breaker(bid_price, candle_time)
+            if breaker:
+                return breaker
+
+        if candle_time <= self.last_processed_candle:
+            return None
+        self.last_processed_candle = candle_time
+        msg = None
+        i = len(candles) - 1
+        if self.position:
+            p = self.position
+            stop_before_bar = float(p["stop"])
+            take_before_bar = float(p["take"])
+            bar_open, bar_low, bar_high = candle["open"], candle["low"], candle["high"]
+            # Conservative OHLC handling: when both stop and target are touched, stop wins.
+            if bar_open <= stop_before_bar:
+                msg = self.close_position(bar_open, "Gap through protective stop", candle_time)
+            elif bar_low <= stop_before_bar:
+                msg = self.close_position(stop_before_bar, "Protective stop (intrabar; conservative fill)", candle_time)
+            elif bar_open >= take_before_bar:
+                msg = self.close_position(bar_open, "Gap through profit target", candle_time)
+            elif bar_high >= take_before_bar:
+                msg = self.close_position(take_before_bar, "Profit target (intrabar)", candle_time)
+            else:
+                sig, why, _ = strategy_signal(candles, ind)
+                if sig == "DEFENSIVE":
+                    msg = self.close_position(bid_price, "Trend structure invalidated", candle_time)
+                else:
+                    p["high"] = max(float(p.get("high", p["entry"])), bar_high)
+                    atr_value = ind["atr14"][i]
+                    if finite_positive(atr_value):
+                        # New trailing stop becomes active from the next candle, never retroactively.
+                        p["stop"] = max(stop_before_bar, p["high"] - 2.5 * atr_value)
+                    p["last_price"] = bid_price
+        elif self.bot_running:
+            breaker = self._check_daily_circuit_breaker(bid_price, candle_time)
+            if breaker:
+                msg = breaker
+            elif self.trades_today() >= self.max_trades_per_day:
+                self.bot_running = False
+                msg = f"Daily trade limit ({self.max_trades_per_day}) reached. Bot paused automatically."
+            elif self.consecutive_losses >= self.max_consecutive_losses:
+                self.bot_running = False
+                msg = "Consecutive-loss circuit breaker reached. Bot paused automatically."
+            else:
+                remaining = self.cooldown_remaining(candles)
+                setup, why = entry_setup_at(candles, ind, i)
+                if remaining > 0:
+                    msg = f"Entry blocked by re-entry cooldown ({remaining} candle(s) remaining)."
+                elif setup:
+                    msg = self.open_position(ask_price, ind["atr14"][i], why, observed_spread, candle_time)
+                elif observed_spread > self.max_spread_pct:
+                    msg = f"Entry blocked: spread {observed_spread:.3f}% is wider than the safety limit."
+        self.save()
+        return msg
+
+
+class CandleChart(tk.Canvas):
+    def __init__(self, master: tk.Widget, **kwargs: Any) -> None:
+        super().__init__(master, bg=PANEL2, highlightthickness=0, **kwargs)
+        self.candles: list[dict[str, float]] = []
+        self.ind: dict[str, list[float]] = {}
+        self.mode = "candles"
+        self.bind("<Configure>", lambda _e: self.draw())
+
+    def set_data(self, candles: list[dict[str, float]], ind: dict[str, list[float]]) -> None:
+        self.candles, self.ind = candles, ind
+        self.draw()
+
+    def draw(self) -> None:
+        self.delete("all")
+        w, h = max(200, self.winfo_width()), max(150, self.winfo_height())
+        left, right, top, bottom = 54, w - 14, 16, h - 42
+        chart_h = bottom - top
+        self.create_text(12, 12, anchor="nw", text="BTC/EUR · KRAKEN OHLC", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
+        if len(self.candles) < 3:
+            self.create_text(w/2, h/2, text="Waiting for live market candles…", fill=MUTED)
+            return
+        data = self.candles[-90:]
+        highs = [c["high"] for c in data]; lows = [c["low"] for c in data]
+        hi, lo = max(highs), min(lows)
+        pad = max((hi - lo) * 0.08, hi * 0.001)
+        hi += pad; lo -= pad
+        if hi <= lo: hi, lo = lo + 1, lo
+        def y(v: float) -> float: return top + (hi - v) / (hi - lo) * chart_h
+        for j in range(5):
+            yy = top + chart_h * j / 4
+            val = hi - (hi-lo) * j / 4
+            self.create_line(left, yy, right, yy, fill=BORDER, dash=(2, 4))
+            self.create_text(left - 8, yy, anchor="e", text=f"{val:,.0f}", fill=MUTED, font=("TkDefaultFont", 8))
+        step = (right - left) / len(data)
+        body_w = max(2, min(9, step * 0.58))
+        for idx, c in enumerate(data):
+            x = left + idx * step + step / 2
+            up = c["close"] >= c["open"]
+            color = GREEN if up else RED
+            self.create_line(x, y(c["high"]), x, y(c["low"]), fill=color, width=1)
+            y1, y2 = y(c["open"]), y(c["close"])
+            self.create_rectangle(x-body_w/2, min(y1,y2), x+body_w/2, max(y1,y2)+1, fill=color, outline=color)
+        # EMA overlays on the same real candle series.
+        start = len(self.candles) - len(data)
+        for key, color in (("ema12", BLUE), ("ema26", AMBER)):
+            vals = self.ind.get(key, [])[start:]
+            if len(vals) == len(data):
+                pts = []
+                for idx, v in enumerate(vals): pts.extend([left + idx*step + step/2, y(v)])
+                if len(pts) >= 4: self.create_line(*pts, fill=color, width=1.5, smooth=False)
+        self.create_text(left, h-18, anchor="w", text=datetime.fromtimestamp(data[0]["time"]).strftime("%d %b %H:%M"), fill=MUTED, font=("TkDefaultFont", 8))
+        self.create_text(right, h-18, anchor="e", text=datetime.fromtimestamp(data[-1]["time"]).strftime("%d %b %H:%M"), fill=MUTED, font=("TkDefaultFont", 8))
+
+
+class EquityChart(tk.Canvas):
+    def __init__(self, master: tk.Widget, **kwargs: Any) -> None:
+        super().__init__(master, bg=PANEL2, highlightthickness=0, **kwargs)
+        self.values: list[float] = []
+        self.bind("<Configure>", lambda _e: self.draw())
+
+    def set_values(self, values: list[float]) -> None:
+        self.values = values
+        self.draw()
+
+    def draw(self) -> None:
+        self.delete("all")
+        w, h = max(200, self.winfo_width()), max(120, self.winfo_height())
+        self.create_text(12, 10, anchor="nw", text="PAPER EQUITY", fill=MUTED, font=("TkDefaultFont", 8, "bold"))
+        if len(self.values) < 2:
+            self.create_text(w/2, h/2, text="Trades will build the equity curve", fill=MUTED)
+            return
+        vals = self.values[-120:]
+        lo, hi = min(vals), max(vals)
+        spread = max(hi-lo, max(abs(hi), 1)*0.001)
+        pts = []
+        for i, v in enumerate(vals):
+            x = 14 + i * (w-28) / max(1, len(vals)-1)
+            y = h-18 - (v-lo)/spread * (h-48)
+            pts.extend([x,y])
+        self.create_line(*pts, fill=BLUE, width=2, smooth=True)
+        self.create_text(12, h-8, anchor="sw", text=fmt_eur(lo), fill=MUTED, font=("TkDefaultFont", 8))
+        self.create_text(w-12, h-8, anchor="se", text=fmt_eur(hi), fill=MUTED, font=("TkDefaultFont", 8))
+
+
+class App(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title(f"{APP_NAME} v{APP_VERSION}")
+        self.geometry("1180x760")
+        self.minsize(1000, 660)
+        self.configure(bg=BG)
+        self.account = PaperAccount()
+        self.interval_name = "15m"
+        self.ticker: dict[str, Any] = {}
+        self.candles: list[dict[str, float]] = []
+        self.ind: dict[str, list[float]] = {}
+        self.last_update = 0.0
+        self.fetching = False
+        self.feed_status = "CONNECTING"
+        self.feed_error = ""
+        self.backtest_result: dict[str, Any] | None = None
+        self.app_config = load_app_config()
+        self.update_repo = str(self.app_config.get("update_repo", "")).strip()
+        self.latest_release: dict[str, Any] | None = None
+        self.latest_release_repo = self.update_repo
+        self.update_checking = False
+        self.nav_buttons: dict[str, tk.Button] = {}
+        self.pages: dict[str, tk.Frame] = {}
+        self.current_page = "Dashboard"
+        self._setup_style()
+        self._build_shell()
+        self.show_page("Dashboard")
+        if hasattr(self.account, "load_error"):
+            self.after(500, lambda: messagebox.showwarning("Saved simulator state could not be loaded", f"A damaged state file was preserved for recovery. A fresh virtual account was loaded. Details: {self.account.load_error}"))
+        self.refresh_market()
+        self.after(POLL_SECONDS * 1000, self.periodic_refresh)
+        self.after(3500, self.check_updates_silent)
+        self.after(6 * 60 * 60 * 1000, self.periodic_update_check)
+
+    def _setup_style(self) -> None:
+        style = ttk.Style(self)
+        try: style.theme_use("clam")
+        except tk.TclError: pass
+        style.configure("TCombobox", fieldbackground=PANEL, background=PANEL, foreground=TEXT, arrowcolor=BLUE)
+        style.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)])
+        style.configure("Treeview", background=PANEL2, fieldbackground=PANEL2, foreground=TEXT, rowheight=27, borderwidth=0)
+        style.configure("Treeview.Heading", background=PANEL, foreground=CYAN, relief="flat")
+        style.map("Treeview", background=[("selected", "#173456")])
+
+    def _build_shell(self) -> None:
+        shell = tk.Frame(self, bg=BG); shell.pack(fill="both", expand=True)
+        sidebar = tk.Frame(shell, bg="#0a1220", width=190); sidebar.pack(side="left", fill="y"); sidebar.pack_propagate(False)
+        brand = tk.Frame(sidebar, bg="#0a1220"); brand.pack(fill="x", padx=16, pady=(20, 26))
+        tk.Label(brand, text="KS", bg="#122b46", fg=CYAN, font=("TkDefaultFont", 16, "bold"), width=3, height=1).pack(side="left", padx=(0,10))
+        btxt = tk.Frame(brand, bg="#0a1220"); btxt.pack(side="left")
+        tk.Label(btxt, text="KINGSEAL", bg="#0a1220", fg=TEXT, font=("TkDefaultFont", 11, "bold")).pack(anchor="w")
+        tk.Label(btxt, text="BTC PAPERLAB", bg="#0a1220", fg=BLUE, font=("TkDefaultFont", 8, "bold")).pack(anchor="w")
+        tk.Label(sidebar, text="WORKSPACE", bg="#0a1220", fg="#637c99", font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=18, pady=(0,8))
+        for name, icon in [("Dashboard", "◫"), ("Paper Trader", "◎"), ("Backtest Lab", "⌁"), ("Knowledge Base", "▤"), ("Settings", "⚙")]:
+            btn = tk.Button(sidebar, text=f"{icon}   {name}", anchor="w", padx=16, pady=11, relief="flat", bd=0,
+                            bg="#0a1220", fg=MUTED, activebackground="#13243a", activeforeground=TEXT,
+                            font=("TkDefaultFont", 10), command=lambda n=name: self.show_page(n))
+            btn.pack(fill="x", padx=8, pady=2); self.nav_buttons[name] = btn
+        spacer = tk.Frame(sidebar, bg="#0a1220"); spacer.pack(fill="both", expand=True)
+        tk.Label(sidebar, text="BTC/EUR ONLY\nNO REAL ORDERS\nNO API KEY", bg="#0a1220", fg="#6e8aa9", justify="left", font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=18, pady=18)
+
+        main = tk.Frame(shell, bg=BG); main.pack(side="left", fill="both", expand=True)
+        header = tk.Frame(main, bg=BG, height=64); header.pack(fill="x", padx=22, pady=(15, 5)); header.pack_propagate(False)
+        self.page_title = tk.Label(header, text="Dashboard", bg=BG, fg=TEXT, font=("TkDefaultFont", 19, "bold")); self.page_title.pack(side="left", anchor="center")
+        self.header_status = tk.Label(header, text="● CONNECTING", bg=BG, fg=AMBER, font=("TkDefaultFont", 9, "bold")); self.header_status.pack(side="right", padx=(12,0))
+        self.refresh_btn = self._button(header, "↻  Refresh", self.refresh_market, compact=True); self.refresh_btn.pack(side="right", padx=6)
+        self.bot_btn = self._button(header, "▶  Start paper bot", self.toggle_bot, compact=True, primary=True); self.bot_btn.pack(side="right", padx=6)
+        self.update_banner = tk.Frame(main, bg="#2a2115", highlightbackground=AMBER, highlightthickness=1)
+        self.update_banner_label = tk.Label(self.update_banner, text="THIS APP IS AN OLDER VERSION. PLEASE UPDATE.",
+                                            bg="#2a2115", fg=AMBER, font=("TkDefaultFont", 9, "bold"))
+        self.update_banner_label.pack(side="left", padx=12, pady=8)
+        self.update_banner_button = self._button(self.update_banner, "Update now", self.install_update, compact=True, primary=True)
+        self.update_banner_button.pack(side="right", padx=8, pady=4)
+        self.update_banner.pack_forget()
+        self.content = tk.Frame(main, bg=BG); self.content.pack(fill="both", expand=True, padx=22, pady=(5,18))
+        self._build_pages()
+
+    def _button(self, parent: tk.Widget, text: str, command: Any, compact: bool = False, primary: bool = False) -> tk.Button:
+        bg = "#16436c" if primary else PANEL
+        fg = TEXT if primary else CYAN
+        return tk.Button(parent, text=text, command=command, bg=bg, fg=fg, activebackground="#205783", activeforeground="white",
+                         relief="flat", bd=0, padx=12 if compact else 16, pady=8 if compact else 10,
+                         font=("TkDefaultFont", 9, "bold"), cursor="hand2")
+
+    def _card(self, parent: tk.Widget, title: str, value: str = "—", sub: str = "") -> tuple[tk.Frame, tk.Label, tk.Label]:
+        frame = tk.Frame(parent, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        tk.Label(frame, text=title.upper(), bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=14, pady=(12,4))
+        val = tk.Label(frame, text=value, bg=PANEL, fg=TEXT, font=("TkDefaultFont", 18, "bold")); val.pack(anchor="w", padx=14)
+        sublabel = tk.Label(frame, text=sub, bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8)); sublabel.pack(anchor="w", padx=14, pady=(2,12))
+        return frame, val, sublabel
+
+    def _build_pages(self) -> None:
+        self._build_dashboard()
+        self._build_paper_page()
+        self._build_backtest_page()
+        self._build_knowledge_page()
+        self._build_settings_page()
+
+    def _build_dashboard(self) -> None:
+        page = tk.Frame(self.content, bg=BG); self.pages["Dashboard"] = page
+        cards = tk.Frame(page, bg=BG); cards.pack(fill="x", pady=(0,12))
+        self.price_card, self.price_value, self.price_sub = self._card(cards, "BTC / EUR last price", "Waiting…", "Public Kraken market data")
+        self.price_card.pack(side="left", fill="x", expand=True, padx=(0,8))
+        self.change_card, self.change_value, self.change_sub = self._card(cards, "24h change", "—", "Based on Kraken ticker")
+        self.change_card.pack(side="left", fill="x", expand=True, padx=4)
+        self.equity_card, self.equity_value, self.equity_sub = self._card(cards, "Paper equity", fmt_eur(self.account.initial), "Virtual balance · no real funds")
+        self.equity_card.pack(side="left", fill="x", expand=True, padx=4)
+        self.pnl_card, self.pnl_value, self.pnl_sub = self._card(cards, "Paper P/L", fmt_eur(0), "Net of simulated costs")
+        self.pnl_card.pack(side="left", fill="x", expand=True, padx=(8,0))
+        mid = tk.Frame(page, bg=BG); mid.pack(fill="both", expand=True)
+        chart_panel = tk.Frame(mid, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); chart_panel.pack(side="left", fill="both", expand=True, padx=(0,10))
+        chart_head = tk.Frame(chart_panel, bg=PANEL); chart_head.pack(fill="x", padx=14, pady=(11,6))
+        tk.Label(chart_head, text="LIVE BTC/EUR CHART", bg=PANEL, fg=TEXT, font=("TkDefaultFont", 10, "bold")).pack(side="left")
+        self.interval_var = tk.StringVar(value=self.interval_name)
+        interval_box = ttk.Combobox(chart_head, textvariable=self.interval_var, values=list(INTERVALS), width=5, state="readonly")
+        interval_box.pack(side="right"); interval_box.bind("<<ComboboxSelected>>", self.change_interval)
+        self.chart = CandleChart(chart_panel, height=360); self.chart.pack(fill="both", expand=True, padx=10, pady=(0,10))
+        right = tk.Frame(mid, bg=BG, width=250); right.pack(side="right", fill="y"); right.pack_propagate(False)
+        signal_panel = tk.Frame(right, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); signal_panel.pack(fill="x", pady=(0,10))
+        tk.Label(signal_panel, text="BOT MARKET READ", bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=13, pady=(12,5))
+        self.signal_value = tk.Label(signal_panel, text="WAITING", bg=PANEL, fg=AMBER, font=("TkDefaultFont", 16, "bold")); self.signal_value.pack(anchor="w", padx=13)
+        self.signal_reason = tk.Label(signal_panel, text="Waiting for enough real candles…", bg=PANEL, fg=MUTED, justify="left", wraplength=215, font=("TkDefaultFont", 9)); self.signal_reason.pack(anchor="w", padx=13, pady=(5,12))
+        metrics = tk.Frame(right, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); metrics.pack(fill="x", pady=(0,10))
+        tk.Label(metrics, text="INDICATORS", bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=13, pady=(12,7))
+        self.metric_labels = {}
+        for key in ["EMA 12", "EMA 26", "EMA 50", "RSI 14", "ATR 14", "ATR %"]:
+            row = tk.Frame(metrics, bg=PANEL); row.pack(fill="x", padx=13, pady=3)
+            tk.Label(row, text=key, bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8)).pack(side="left")
+            v = tk.Label(row, text="—", bg=PANEL, fg=TEXT, font=("TkDefaultFont", 8, "bold")); v.pack(side="right")
+            self.metric_labels[key] = v
+        tk.Label(metrics, text="Calculated from closed candles", bg=PANEL, fg="#627b98", font=("TkDefaultFont", 7)).pack(anchor="w", padx=13, pady=(6,11))
+        risk = tk.Frame(right, bg="#1b1a17", highlightbackground="#4d3b20", highlightthickness=1); risk.pack(fill="x")
+        tk.Label(risk, text="RISK STATUS", bg="#1b1a17", fg=AMBER, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=13, pady=(11,5))
+        self.risk_text = tk.Label(risk, text="Awaiting market data", bg="#1b1a17", fg="#e5cda9", justify="left", wraplength=215, font=("TkDefaultFont", 8)); self.risk_text.pack(anchor="w", padx=13, pady=(0,11))
+        bottom = tk.Frame(page, bg=BG); bottom.pack(fill="x", pady=(12,0))
+        logpanel = tk.Frame(bottom, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); logpanel.pack(fill="x")
+        head = tk.Frame(logpanel, bg=PANEL); head.pack(fill="x", padx=13, pady=(10,4))
+        tk.Label(head, text="BOT ACTIVITY", bg=PANEL, fg=TEXT, font=("TkDefaultFont", 9, "bold")).pack(side="left")
+        self.activity_text = tk.Label(logpanel, text="No paper trades yet. Start the paper bot to let it evaluate live BTC/EUR data.", bg=PANEL, fg=MUTED, anchor="w", justify="left", font=("TkDefaultFont", 8))
+        self.activity_text.pack(fill="x", padx=13, pady=(0,11))
+
+    def _build_paper_page(self) -> None:
+        page = tk.Frame(self.content, bg=BG); self.pages["Paper Trader"] = page
+        intro = tk.Label(page, text="SIMULATED EXECUTION ONLY  ·  Signals use real BTC/EUR market data. No exchange orders can be sent.", bg=BG, fg=CYAN, font=("TkDefaultFont", 9, "bold")); intro.pack(anchor="w", pady=(0,12))
+        cards = tk.Frame(page, bg=BG); cards.pack(fill="x")
+        self.paper_cash_card, self.paper_cash_value, self.paper_cash_sub = self._card(cards, "Available virtual cash", fmt_eur(self.account.cash), "Spendable simulator balance")
+        self.paper_cash_card.pack(side="left", fill="x", expand=True, padx=(0,8))
+        self.paper_position_card, self.paper_position_value, self.paper_position_sub = self._card(cards, "Open BTC position", "None", "Long-only · no leverage")
+        self.paper_position_card.pack(side="left", fill="x", expand=True, padx=4)
+        self.paper_day_card, self.paper_day_value, self.paper_day_sub = self._card(cards, "Today's P/L", fmt_eur(self.account.today_pnl()), "Realized + unrealized · local day")
+        self.paper_day_card.pack(side="left", fill="x", expand=True, padx=4)
+        self.paper_equity_card, self.paper_equity_value, self.paper_equity_sub = self._card(cards, "Current equity", fmt_eur(self.account.initial), "Cash + virtual position value")
+        self.paper_equity_card.pack(side="left", fill="x", expand=True, padx=(8,0))
+        controls = tk.Frame(page, bg=BG); controls.pack(fill="x", pady=12)
+        self._button(controls, "▶  Start / Resume bot", self.toggle_bot, primary=True).pack(side="left", padx=(0,8))
+        self._button(controls, "■  Pause bot", self.pause_bot).pack(side="left", padx=4)
+        self._button(controls, "Close virtual position", self.manual_close).pack(side="left", padx=4)
+        self._button(controls, "Reset simulator", self.reset_simulator).pack(side="right")
+        split = tk.Frame(page, bg=BG); split.pack(fill="both", expand=True)
+        left = tk.Frame(split, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); left.pack(side="left", fill="both", expand=True, padx=(0,10))
+        tk.Label(left, text="OPEN POSITION", bg=PANEL, fg=TEXT, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=14, pady=(12,7))
+        self.position_detail = tk.Label(left, text="No open position. Bot waits for the full trend + momentum setup.", bg=PANEL, fg=MUTED, justify="left", anchor="nw", font=("TkDefaultFont", 9)); self.position_detail.pack(fill="both", expand=True, padx=14, pady=(0,12))
+        right = tk.Frame(split, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); right.pack(side="right", fill="both", expand=True)
+        tk.Label(right, text="RECENT PAPER TRADES", bg=PANEL, fg=TEXT, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=14, pady=(12,7))
+        self.trades_tree = ttk.Treeview(right, columns=("time", "entry", "exit", "pnl", "reason"), show="headings", height=10)
+        for col, title, width in [("time","Time",115),("entry","Entry",90),("exit","Exit",90),("pnl","Net P/L",90),("reason","Exit reason",145)]:
+            self.trades_tree.heading(col, text=title); self.trades_tree.column(col, width=width, anchor="w")
+        self.trades_tree.pack(fill="both", expand=True, padx=10, pady=(0,10))
+
+    def _build_backtest_page(self) -> None:
+        page = tk.Frame(self.content, bg=BG); self.pages["Backtest Lab"] = page
+        tk.Label(page, text="TEST THE RULES ON REAL HISTORICAL CANDLES", bg=BG, fg=TEXT, font=("TkDefaultFont", 13, "bold")).pack(anchor="w", pady=(0,5))
+        tk.Label(page, text="A backtest is historical simulation, not a forecast. Costs and slippage are deducted; results are not guaranteed to repeat.", bg=BG, fg=MUTED, font=("TkDefaultFont", 9)).pack(anchor="w", pady=(0,14))
+        controls = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); controls.pack(fill="x", pady=(0,12))
+        tk.Label(controls, text="Data interval", bg=PANEL, fg=MUTED).pack(side="left", padx=(14,6), pady=12)
+        self.backtest_interval = tk.StringVar(value="1h")
+        cb = ttk.Combobox(controls, textvariable=self.backtest_interval, values=list(INTERVALS), state="readonly", width=6); cb.pack(side="left", pady=12)
+        self._button(controls, "Run backtest on real candles", self.run_backtest, primary=True).pack(side="left", padx=12, pady=7)
+        self.backtest_status = tk.Label(controls, text="No backtest run yet", bg=PANEL, fg=MUTED); self.backtest_status.pack(side="right", padx=14)
+        stats = tk.Frame(page, bg=BG); stats.pack(fill="x")
+        self.bt_cards = {}
+        for title in ["Net return", "Max drawdown", "Closed trades", "Win rate", "Profit factor"]:
+            f, v, s = self._card(stats, title, "—", "Awaiting backtest"); f.pack(side="left", fill="x", expand=True, padx=4); self.bt_cards[title] = (v,s)
+        chart_panel = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); chart_panel.pack(fill="both", expand=True, pady=12)
+        tk.Label(chart_panel, text="BACKTEST EQUITY CURVE", bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8, "bold")).pack(anchor="w", padx=13, pady=(10,2))
+        self.bt_chart = EquityChart(chart_panel, height=260); self.bt_chart.pack(fill="both", expand=True, padx=8, pady=8)
+        self.bt_detail = tk.Label(page, text="The test uses the most recent historical candles available from Kraken's public OHLC endpoint (up to 720 per request).", bg=BG, fg=MUTED, justify="left", wraplength=850, font=("TkDefaultFont", 9)); self.bt_detail.pack(anchor="w")
+
+    def _build_knowledge_page(self) -> None:
+        page = tk.Frame(self.content, bg=BG); self.pages["Knowledge Base"] = page
+        tk.Label(page, text="TRADING KNOWLEDGE & RISK LIBRARY", bg=BG, fg=TEXT, font=("TkDefaultFont", 13, "bold")).pack(anchor="w", pady=(0,4))
+        tk.Label(page, text=f"{len(KNOWLEDGE)} curated learning notes · source links · built in and available offline · not an AI model trained on millions of pages", bg=BG, fg=MUTED, font=("TkDefaultFont", 9)).pack(anchor="w", pady=(0,12))
+        body = tk.Frame(page, bg=BG); body.pack(fill="both", expand=True)
+        left = tk.Frame(body, bg=PANEL, width=305, highlightbackground=BORDER, highlightthickness=1); left.pack(side="left", fill="y", padx=(0,10)); left.pack_propagate(False)
+        self.knowledge_search = tk.StringVar()
+        search = tk.Entry(left, textvariable=self.knowledge_search, bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat")
+        search.pack(fill="x", padx=10, pady=10); search.insert(0, "Search lessons…")
+        search.bind("<KeyRelease>", lambda _e: self.populate_knowledge())
+        self.knowledge_list = tk.Listbox(left, bg=PANEL, fg=TEXT, selectbackground="#1b4770", selectforeground="white", relief="flat", highlightthickness=0, font=("TkDefaultFont", 9))
+        self.knowledge_list.pack(fill="both", expand=True, padx=8, pady=(0,8)); self.knowledge_list.bind("<<ListboxSelect>>", self.show_knowledge_item)
+        right = tk.Frame(body, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); right.pack(side="left", fill="both", expand=True)
+        self.knowledge_title = tk.Label(right, text="Choose a learning note", bg=PANEL, fg=TEXT, font=("TkDefaultFont", 14, "bold"), wraplength=650, justify="left"); self.knowledge_title.pack(anchor="w", padx=18, pady=(18,10))
+        self.knowledge_body = tk.Label(right, text="The library covers chart data, indicators, position sizing, stops, costs, backtesting, volatility, execution and operational risk.", bg=PANEL, fg=MUTED, justify="left", anchor="nw", wraplength=700, font=("TkDefaultFont", 10)); self.knowledge_body.pack(fill="x", padx=18, pady=(0,14))
+        self.knowledge_risk = tk.Label(right, text="", bg="#1b1a17", fg="#e6c997", justify="left", anchor="w", wraplength=700, font=("TkDefaultFont", 9)); self.knowledge_risk.pack(fill="x", padx=18, pady=(0,12))
+        self.knowledge_source = self._button(right, "Open source reference ↗", lambda: None); self.knowledge_source.pack(anchor="w", padx=18, pady=(0,18))
+        self.knowledge_url = ""
+        self.populate_knowledge()
+        if KNOWLEDGE: self.show_knowledge(0)
+
+    def _build_settings_page(self) -> None:
+        page = tk.Frame(self.content, bg=BG); self.pages["Settings"] = page
+        tk.Label(page, text="SIMULATOR SETTINGS", bg=BG, fg=TEXT, font=("TkDefaultFont", 13, "bold")).pack(anchor="w", pady=(0,5))
+        tk.Label(page, text="These values affect virtual fills only. Changes never connect to an exchange account.", bg=BG, fg=MUTED, font=("TkDefaultFont", 9)).pack(anchor="w", pady=(0,14))
+        panel = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); panel.pack(anchor="nw", fill="x")
+        self.setting_vars: dict[str, tk.StringVar] = {}
+        fields = [
+            ("max_risk_pct", "Planned equity risk per trade (%)", "0.25"),
+            ("max_position_pct", "Maximum position value (% of equity)", "15"),
+            ("daily_loss_pct", "Daily equity-loss pause limit (%)", "1"),
+            ("fee_pct", "Simulated fee per side (%)", "0.26"),
+            ("slippage_pct", "Simulated slippage per side (%)", "0.05"),
+            ("max_spread_pct", "Maximum spread allowed for new entries (%)", "0.15"),
+        ]
+        for key, label, default in fields:
+            row = tk.Frame(panel, bg=PANEL); row.pack(fill="x", padx=16, pady=8)
+            tk.Label(row, text=label, bg=PANEL, fg=TEXT, width=42, anchor="w", font=("TkDefaultFont", 9)).pack(side="left")
+            var = tk.StringVar(value=str(getattr(self.account, key))); self.setting_vars[key] = var
+            ent = tk.Entry(row, textvariable=var, bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat", width=12)
+            ent.pack(side="left", padx=10, ipady=5)
+        self._button(panel, "Save simulator settings", self.save_settings, primary=True).pack(anchor="w", padx=16, pady=14)
+        info = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); info.pack(fill="x", pady=14)
+        tk.Label(info, text="DATA & SAFETY", bg=PANEL, fg=CYAN, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=16, pady=(13,7))
+        safety = ("• Market data: Kraken public Spot REST API (no account or API key).\n"
+                  "• Pair: BTC/EUR only. Long-only paper simulation; no leverage, shorts, withdrawals or real orders.\n"
+                  "• Bot state is saved locally in ~/.local/share/kingseal-btc-paperlab/state.json.\n"
+                  "• The bot always restarts paused. It will not auto-resume after you close the app.\n"
+                  "• No AI provider is used. Signals are transparent rules, not a trained model.")
+        tk.Label(info, text=safety, bg=PANEL, fg=MUTED, justify="left", anchor="w", font=("TkDefaultFont", 9)).pack(fill="x", padx=16, pady=(0,14))
+        updater = tk.Frame(page, bg=PANEL, highlightbackground=BORDER, highlightthickness=1); updater.pack(fill="x", pady=(0,12))
+        tk.Label(updater, text=f"APPLICATION UPDATER  ·  INSTALLED VERSION {APP_VERSION}", bg=PANEL, fg=CYAN, font=("TkDefaultFont", 9, "bold")).pack(anchor="w", padx=16, pady=(12,5))
+        tk.Label(updater, text="Connect this app to a public GitHub repository that publishes release ZIPs. GitHub's SHA-256 asset digest is checked before files are replaced.", bg=PANEL, fg=MUTED, wraplength=850, justify="left", font=("TkDefaultFont", 9)).pack(anchor="w", padx=16, pady=(0,8))
+        repo_row = tk.Frame(updater, bg=PANEL); repo_row.pack(fill="x", padx=16, pady=(0,8))
+        tk.Label(repo_row, text="GitHub repository (owner/name)", bg=PANEL, fg=TEXT, width=30, anchor="w").pack(side="left")
+        self.update_repo_var = tk.StringVar(value=self.update_repo)
+        tk.Entry(repo_row, textvariable=self.update_repo_var, bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat", width=34).pack(side="left", padx=8, ipady=5)
+        self.update_status_label = tk.Label(updater, text="Update source not configured." if not self.update_repo else "Update source saved.", bg=PANEL, fg=MUTED, font=("TkDefaultFont", 8))
+        self.update_status_label.pack(anchor="w", padx=16, pady=(0,8))
+        update_buttons = tk.Frame(updater, bg=PANEL); update_buttons.pack(anchor="w", padx=16, pady=(0,12))
+        self._button(update_buttons, "Save source + check", self.save_update_source_and_check, primary=True).pack(side="left", padx=(0,8))
+        self._button(update_buttons, "Check again", self.check_updates, compact=True).pack(side="left")
+        self._button(page, "Open Kraken API documentation ↗", lambda: webbrowser.open("https://docs.kraken.com/api/" )).pack(anchor="w")
+
+    def show_page(self, name: str) -> None:
+        self.current_page = name
+        for p in self.pages.values(): p.pack_forget()
+        self.pages[name].pack(fill="both", expand=True)
+        self.page_title.config(text=name)
+        for n,b in self.nav_buttons.items():
+            b.configure(bg="#132b45" if n == name else "#0a1220", fg=CYAN if n == name else MUTED)
+        self.refresh_header()
+        if name == "Paper Trader": self.update_paper_page()
+
+    def refresh_header(self) -> None:
+        if self.feed_status == "LIVE":
+            self.header_status.config(text="● LIVE MARKET DATA", fg=GREEN)
+        elif self.feed_status == "ERROR":
+            self.header_status.config(text="● DATA ERROR", fg=RED)
+        else:
+            self.header_status.config(text="● CONNECTING", fg=AMBER)
+        self.bot_btn.config(text="Ⅱ  Pause paper bot" if self.account.bot_running else "▶  Start paper bot", bg="#153d36" if self.account.bot_running else "#16436c")
+
+    def change_interval(self, _event: Any = None) -> None:
+        val = self.interval_var.get()
+        if val in INTERVALS:
+            self.interval_name = val
+            self.refresh_market()
+
+    def periodic_refresh(self) -> None:
+        self.refresh_market()
+        self.after(POLL_SECONDS * 1000, self.periodic_refresh)
+        self.after(3500, self.check_updates_silent)
+        self.after(6 * 60 * 60 * 1000, self.periodic_update_check)
+
+    def refresh_market(self) -> None:
+        if self.fetching: return
+        self.fetching = True
+        interval = INTERVALS[self.interval_name]
+        def worker() -> None:
+            try:
+                ticker, candles = fetch_market(interval)
+                self.after(0, lambda: self.market_success(ticker, candles))
+            except Exception as exc:
+                msg = str(exc)
+                self.after(0, lambda m=msg: self.market_failure(m))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def market_success(self, ticker: dict[str, Any], candles: list[dict[str, float]]) -> None:
+        self.fetching = False
+        try:
+            price = float(ticker["c"][0]); bid = float(ticker["b"][0]); ask = float(ticker["a"][0])
+            if not all(finite_positive(x) for x in (price, bid, ask)) or bid > ask:
+                raise ValueError("Kraken returned an invalid BTC/EUR quote.")
+            spread_pct = (ask - bid) / price * 100.0
+            if spread_pct > 2.0:
+                raise ValueError(f"Abnormal bid/ask spread ({spread_pct:.2f}%). New entries are blocked.")
+            if len(candles) < 101:
+                raise ValueError("Not enough closed candles for the strategy's 100-candle warm-up.")
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            self.market_failure(str(exc)); return
+        self.ticker = ticker; self.candles = candles; self.ind = calculate_indicators(candles)
+        self.last_update = time.time(); self.feed_status = "LIVE"; self.feed_error = ""
+        self.update_market_ui(price, bid, ask)
+        # evaluate also monitors protective exits while paused, but only creates entries when running.
+        msg = self.account.evaluate(price, candles[-1], self.ind, candles, bid=bid, ask=ask, spread_pct=spread_pct)
+        if msg:
+            self.activity_text.config(text=f"{datetime.now().astimezone().strftime('%H:%M:%S')}  ·  {msg}")
+        self.refresh_header(); self.update_paper_page()
+
+    def market_failure(self, error: str) -> None:
+        self.fetching = False; self.feed_status = "ERROR"; self.feed_error = error
+        # Do not silently resume after an exchange/network outage. The user must restart it.
+        if self.account.bot_running:
+            self.account.bot_running = False
+            self.account.save()
+            self.activity_text.config(text="Paper bot paused automatically because market data failed validation or became unavailable. Resume manually after the live feed is healthy.")
+        self.refresh_header(); self.risk_text.config(text=f"Market feed unavailable: {error}\nNew entries are blocked. The bot was paused and must be resumed manually.")
+        self.price_sub.config(text="Last quote may be stale · do not treat as live")
+
+    def update_market_ui(self, price: float, bid: float, ask: float) -> None:
+        change = 0.0
+        try:
+            opening = float(self.ticker["o"]); change = (price / opening - 1) * 100 if opening else 0
+        except Exception: pass
+        self.price_value.config(text=fmt_eur(price)); self.price_sub.config(text=f"Bid {fmt_eur(bid)}  ·  Ask {fmt_eur(ask)}  ·  Updated {datetime.now().astimezone().strftime('%H:%M:%S')}")
+        self.change_value.config(text=fmt_pct(change), fg=GREEN if change >= 0 else RED)
+        self.change_sub.config(text="Kraken ticker · rolling 24h open")
+        equity = self.account.equity(price); pnl = equity - self.account.initial
+        self.equity_value.config(text=fmt_eur(equity)); self.equity_sub.config(text=f"Virtual cash {fmt_eur(self.account.cash)}")
+        self.pnl_value.config(text=fmt_eur(pnl), fg=GREEN if pnl >= 0 else RED); self.pnl_sub.config(text=f"{fmt_pct(pnl/self.account.initial*100 if self.account.initial else 0)} vs starting balance")
+        sig, why, strength = strategy_signal(self.candles, self.ind)
+        self.signal_value.config(text=sig, fg=GREEN if sig == "BUY SETUP" else RED if sig == "DEFENSIVE" else AMBER)
+        self.signal_reason.config(text=why)
+        i = len(self.candles)-1
+        for key, val in [("EMA 12", self.ind["ema12"][i]), ("EMA 26", self.ind["ema26"][i]), ("EMA 50", self.ind["ema50"][i]), ("RSI 14", strength), ("ATR 14", self.ind["atr14"][i]), ("ATR %", self.ind["atr14"][i]/price*100 if price else 0)]:
+            self.metric_labels[key].config(text=f"{val:,.2f}" if key not in ("RSI 14","ATR %") else f"{val:.1f}{'%' if key == 'ATR %' else ''}")
+        risk_lines = []
+        atr_pct = self.ind["atr14"][i] / price * 100 if price else 0
+        if atr_pct > 3: risk_lines.append(f"High short-term volatility: ATR is {atr_pct:.2f}% of price.")
+        if self.account.daily_limit_hit(bid if self.ticker else None): risk_lines.append("Daily mark-to-market equity-loss limit reached: entries disabled.")
+        if self.account.trades_today() >= self.account.max_trades_per_day: risk_lines.append("Daily trade-count cap reached.")
+        if self.account.consecutive_losses >= self.account.max_consecutive_losses: risk_lines.append("Consecutive-loss circuit breaker active.")
+        spread_pct = ((ask - bid) / price * 100.0) if self.ticker and price else 0.0
+        if self.ticker and spread_pct > self.account.max_spread_pct: risk_lines.append(f"Wide spread: {spread_pct:.3f}% exceeds entry limit.")
+        if self.account.position: risk_lines.append(f"Open simulated position · stop {fmt_eur(self.account.position['stop'])} · target {fmt_eur(self.account.position['take'])}.")
+        if not risk_lines: risk_lines.append("No risk rule currently triggered. This does not mean the market is safe.")
+        self.risk_text.config(text="\n".join(risk_lines))
+        self.chart.set_data(self.candles, self.ind)
+
+    def toggle_bot(self) -> None:
+        if self.feed_status != "LIVE" or len(self.candles) < 101:
+            messagebox.showwarning("Market data not ready", "Wait until live Kraken candles are loaded before starting the paper bot."); return
+        if self.account.bot_running:
+            self.pause_bot(); return
+        current_bid = float(self.ticker["b"][0]) if self.ticker else None
+        if self.account.daily_limit_hit(current_bid):
+            messagebox.showwarning("Daily limit reached", "The daily mark-to-market equity-loss limit has been reached. The bot cannot resume until the next local day."); return
+        if self.account.consecutive_losses >= self.account.max_consecutive_losses:
+            messagebox.showwarning("Risk circuit breaker", "The consecutive-loss circuit breaker is active. The bot is paused until the next local day."); return
+        self.account.bot_running = True; self.account.save(); self.activity_text.config(text="Paper bot resumed. It will evaluate closed candles and monitor virtual stops. No real orders are possible.")
+        self.refresh_header()
+
+    def pause_bot(self) -> None:
+        self.account.bot_running = False; self.account.save(); self.activity_text.config(text="Paper bot paused. Any open virtual position remains visible; virtual protective levels continue to be monitored while the app is open."); self.refresh_header()
+
+    def manual_close(self) -> None:
+        if not self.account.position:
+            messagebox.showinfo("No open position", "There is no virtual BTC position to close."); return
+        if not self.ticker:
+            messagebox.showwarning("No live price", "Cannot simulate a close without a current BTC/EUR quote."); return
+        msg = self.account.close_position(float(self.ticker["b"][0]), "Manual paper close", self.account.last_processed_candle)
+        self.activity_text.config(text=msg); self.update_paper_page(); self.update_dashboard_paper_values()
+
+    def reset_simulator(self) -> None:
+        if not messagebox.askyesno("Reset paper account", "Reset virtual balance, open position and trade history to €1,000? This cannot be undone."):
+            return
+        self.account = PaperAccount()
+        self.account.initial = STARTING_BALANCE; self.account.cash = STARTING_BALANCE
+        self.account.position = None; self.account.trades = []; self.account.bot_running = False
+        self.account.last_processed_candle = 0; self.account.last_exit_candle = 0
+        self.account.consecutive_losses = 0
+        self.account.daily_start_date = datetime.now().astimezone().date().isoformat()
+        self.account.daily_start_equity = STARTING_BALANCE
+        self.account.save()
+        self.activity_text.config(text="Paper account reset to €1,000 virtual cash. Bot is paused.")
+        self.update_paper_page(); self.refresh_header()
+        if self.ticker: self.update_market_ui(float(self.ticker["c"][0]), float(self.ticker["b"][0]), float(self.ticker["a"][0]))
+
+    def update_dashboard_paper_values(self) -> None:
+        if self.ticker:
+            p = float(self.ticker["c"][0]); eq = self.account.equity(p); pnl = eq-self.account.initial
+            self.equity_value.config(text=fmt_eur(eq)); self.equity_sub.config(text=f"Virtual cash {fmt_eur(self.account.cash)}")
+            self.pnl_value.config(text=fmt_eur(pnl), fg=GREEN if pnl >= 0 else RED)
+            self.pnl_sub.config(text=f"{fmt_pct(pnl/self.account.initial*100 if self.account.initial else 0)} vs starting balance")
+
+    def update_paper_page(self) -> None:
+        if not hasattr(self, "paper_cash_value"): return
+        self.paper_cash_value.config(text=fmt_eur(self.account.cash))
+        price = float(self.ticker["c"][0]) if self.ticker else 0.0
+        equity = self.account.equity(price)
+        self.paper_equity_value.config(text=fmt_eur(equity))
+        day_pnl = self.account.today_pnl(price if price > 0 else None)
+        self.paper_day_value.config(text=fmt_eur(day_pnl), fg=GREEN if day_pnl >= 0 else RED)
+        if self.account.position:
+            p = self.account.position
+            self.paper_position_value.config(text=f"{p['qty']:.6f} BTC")
+            self.paper_position_sub.config(text=f"Entry {fmt_eur(p['entry'])}")
+            current_val = p["qty"]*price
+            floating = current_val - p["qty"]*p["entry"] - p["entry_fee"]
+            self.position_detail.config(text=(f"Quantity: {p['qty']:.6f} BTC\nEntry: {fmt_eur(p['entry'])}\nCurrent price: {fmt_eur(price)}\n"
+                f"Unrealized P/L (approx.): {fmt_eur(floating)}\nProtective stop: {fmt_eur(p['stop'])}\nTarget: {fmt_eur(p['take'])}\n"
+                f"Opened: {p['opened']}\nEntry reason: {p['reason']}\nSpread at entry: {p.get('spread_pct_at_entry', 0):.3f}%\n"
+                f"Re-entry cooldown: {self.account.cooldown_candles} closed candles\n\nThis position is virtual. It is not held on an exchange."))
+        else:
+            self.paper_position_value.config(text="None"); self.paper_position_sub.config(text="Waiting for a valid setup")
+            self.position_detail.config(text=(f"No open virtual position. The bot waits for a fresh EMA 12/26 bullish crossover, rising EMA 50, RSI confirmation, ATR% and volume filters.\n"
+                f"Guardrails: {self.account.cooldown_candles}-candle cooldown · max {self.account.max_trades_per_day} trades/day · pause after {self.account.max_consecutive_losses} consecutive losses · {self.account.daily_loss_pct:.2f}% daily equity-loss limit.\n"
+                "ATR stop/target · long-only · no leverage · no real orders."))
+        for item in self.trades_tree.get_children(): self.trades_tree.delete(item)
+        for t in reversed(self.account.trades[-50:]):
+            dt = str(t.get("time", ""))[11:19]
+            color_tag = "positive" if float(t.get("pnl",0)) >= 0 else "negative"
+            self.trades_tree.insert("", "end", values=(dt, fmt_eur(float(t.get("entry",0))), fmt_eur(float(t.get("exit",0))), fmt_eur(float(t.get("pnl",0))), t.get("reason", "")), tags=(color_tag,))
+        self.trades_tree.tag_configure("positive", foreground=GREEN); self.trades_tree.tag_configure("negative", foreground=RED)
+
+    def save_settings(self) -> None:
+        try:
+            vals = {k: float(v.get().replace(",", ".")) for k,v in self.setting_vars.items()}
+            bounds = {"max_risk_pct": (0.05, 0.25), "max_position_pct": (1.0, 15.0), "daily_loss_pct": (0.25, 1.0), "fee_pct": (0.0, 2.0), "slippage_pct": (0.0, 2.0), "max_spread_pct": (0.01, 0.15)}
+            for k, x in vals.items():
+                lo, hi = bounds[k]
+                if not lo <= x <= hi: raise ValueError(f"{k}: enter a value from {lo} to {hi}.")
+                setattr(self.account, k, x)
+            self.account.save(); messagebox.showinfo("Settings saved", "Paper simulator settings saved. These values only affect virtual trading.")
+        except ValueError as exc:
+            messagebox.showerror("Invalid setting", str(exc))
+
+    def save_update_source_and_check(self) -> None:
+        repo = self.update_repo_var.get().strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            messagebox.showerror("Invalid update source", "Enter a public GitHub repository in owner/name format, for example yourname/KingSealBTC-PaperLab.")
+            return
+        self.update_repo = repo
+        self.app_config["update_repo"] = repo
+        try:
+            save_app_config(self.app_config)
+        except OSError as exc:
+            messagebox.showerror("Could not save update source", str(exc)); return
+        self.check_updates()
+
+    def check_updates_silent(self) -> None:
+        if self.update_repo:
+            self.check_updates(silent=True)
+
+    def periodic_update_check(self) -> None:
+        self.check_updates_silent()
+        self.after(6 * 60 * 60 * 1000, self.periodic_update_check)
+
+    def check_updates(self, silent: bool = False) -> None:
+        if self.update_checking:
+            return
+        repo = self.update_repo
+        if hasattr(self, "update_repo_var"):
+            repo = self.update_repo_var.get().strip() or repo
+        if not repo:
+            if hasattr(self, "update_status_label"):
+                self.update_status_label.config(text="Update source not configured. Add your public GitHub owner/name first.")
+            if not silent:
+                messagebox.showinfo("Updater not configured", "The app includes an updater, but it needs a public GitHub repository that hosts its releases. Configure owner/name in Settings first.")
+            return
+        self.update_checking = True
+        if hasattr(self, "update_status_label"):
+            self.update_status_label.config(text="Checking the latest public GitHub release…")
+
+        def worker() -> None:
+            try:
+                from updater import fetch_latest_release, is_newer_version
+                release = fetch_latest_release(repo)
+                newer = is_newer_version(release["version"], APP_VERSION)
+                self.after(0, lambda r=release, n=newer, source=repo: self._update_check_complete(r, n, silent, source))
+            except Exception as exc:
+                self.after(0, lambda e=str(exc): self._update_check_failed(e, silent))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_check_complete(self, release: dict[str, Any], newer: bool, silent: bool, repo: str = "") -> None:
+        self.update_checking = False
+        self.latest_release = release if newer else None
+        self.latest_release_repo = repo or self.update_repo
+        if newer:
+            ver = release["version"]
+            self.update_banner_label.config(text=f"THIS APP IS AN OLDER VERSION. PLEASE UPDATE. · v{ver} AVAILABLE")
+            self.update_banner_button.config(text=f"Update to v{ver}")
+            self.update_banner.pack(fill="x", padx=22, pady=(0,5), before=self.content)
+            status = f"Update available: v{ver}. The downloaded archive's SHA-256 digest will be verified before installation."
+            if not silent:
+                messagebox.showinfo("Update available", f"KingSeal BTC PaperLab v{ver} is available. The bot will be paused before updating.")
+        else:
+            self.update_banner.pack_forget()
+            status = f"You are up to date (v{APP_VERSION}). Latest release: {release['version']}."
+            if not silent:
+                messagebox.showinfo("No update available", status)
+        if hasattr(self, "update_status_label"):
+            self.update_status_label.config(text=status)
+
+    def _update_check_failed(self, error: str, silent: bool) -> None:
+        self.update_checking = False
+        if hasattr(self, "update_status_label"):
+            self.update_status_label.config(text=f"Update check failed: {error}")
+        if not silent:
+            messagebox.showerror("Update check failed", error)
+
+    def install_update(self) -> None:
+        if not self.latest_release:
+            messagebox.showwarning("No update", "Check for an update first."); return
+        if self.account.bot_running:
+            self.account.bot_running = False
+            self.account.save()
+        release = self.latest_release
+        ok = messagebox.askyesno("Install update", f"Install KingSeal BTC PaperLab v{release['version']}?\n\nThe simulator will pause and close. Your virtual account and trade history are stored separately and will be preserved.")
+        if not ok:
+            return
+        helper = Path(__file__).with_name("updater.py")
+        if not helper.is_file():
+            messagebox.showerror("Updater missing", "The update helper is missing. Reinstall the app from a complete package."); return
+        try:
+            subprocess.Popen([
+                sys.executable, str(helper), "--apply", self.latest_release_repo or self.update_repo,
+                str(release["version"]), str(release["download_url"]), str(release["digest"]),
+                str(Path(__file__).resolve().parent), str(os.getpid()),
+            ], cwd=str(Path(__file__).resolve().parent), start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.account.bot_running = False
+            self.account.save()
+            self.destroy()
+        except OSError as exc:
+            messagebox.showerror("Could not start updater", str(exc))
+
+    def populate_knowledge(self) -> None:
+        if not hasattr(self, "knowledge_list"): return
+        q = self.knowledge_search.get().strip().lower()
+        if q == "search lessons…": q = ""
+        self.filtered_knowledge = [i for i, k in enumerate(KNOWLEDGE) if q in (k["title"]+k["category"]+k["body"]+k["risk"]).lower()]
+        self.knowledge_list.delete(0, "end")
+        for i in self.filtered_knowledge: self.knowledge_list.insert("end", f"{KNOWLEDGE[i]['category']}  ·  {KNOWLEDGE[i]['title']}")
+
+    def show_knowledge_item(self, _event: Any = None) -> None:
+        sel = self.knowledge_list.curselection()
+        if sel: self.show_knowledge(self.filtered_knowledge[sel[0]])
+
+    def show_knowledge(self, idx: int) -> None:
+        item = KNOWLEDGE[idx]
+        self.knowledge_title.config(text=item["title"])
+        self.knowledge_body.config(text=item["body"])
+        self.knowledge_risk.config(text="RISK NOTE  ·  " + item["risk"])
+        self.knowledge_url = item["url"]
+        self.knowledge_source.config(command=lambda u=item["url"]: webbrowser.open(u))
+
+    def run_backtest(self) -> None:
+        interval_name = self.backtest_interval.get()
+        interval = INTERVALS.get(interval_name, 60)
+        self.backtest_status.config(text="Loading historical data…")
+        def worker() -> None:
+            try:
+                _ticker, candles = fetch_market(interval)
+                result = self.backtest(candles)
+                self.after(0, lambda: self.show_backtest(result, interval_name, len(candles)))
+            except Exception as exc:
+                self.after(0, lambda e=str(exc): self.backtest_status.config(text=f"Error: {e}"))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def backtest(self, candles: list[dict[str, float]]) -> dict[str, Any]:
+        """Chronological next-bar-open simulation with costs and conservative exits."""
+        if len(candles) < 180:
+            raise ValueError("At least 180 closed candles are required for a meaningful split backtest.")
+        ind = calculate_indicators(candles)
+        fee = self.account.fee_pct / 100.0
+        slip = self.account.slippage_pct / 100.0
+        # Kraken OHLC candles do not include historical bid/ask, so assume the configured
+        # maximum allowed spread on every simulated round trip rather than silently using zero.
+        half_spread = min(self.account.max_spread_pct, 0.15) / 200.0
+        sell_cost_rate = slip + half_spread
+        buy_cost_rate = slip + half_spread
+        risk_pct = min(self.account.max_risk_pct, 0.25) / 100.0
+        position_cap = min(self.account.max_position_pct, 15.0) / 100.0
+        daily_loss_pct = min(self.account.daily_loss_pct, 1.0)
+        split = max(120, int(len(candles) * 0.70))
+
+        def simulate(first: int, last: int) -> dict[str, Any]:
+            cash = STARTING_BALANCE
+            pos: dict[str, float] | None = None
+            trades: list[dict[str, Any]] = []
+            curve = [cash]
+            peak = cash
+            max_dd = 0.0
+            last_exit = -10_000
+            active_day = datetime.fromtimestamp(candles[first]["time"]).astimezone().date()
+            daily_start_equity = cash
+            daily_trades = 0
+            consecutive_losses = 0
+            daily_blocked = False
+            last_equity = cash
+
+            def close_at(exit_price: float, reason: str) -> float:
+                nonlocal cash, pos, consecutive_losses, last_exit
+                assert pos is not None
+                fill = max(0.0, exit_price * (1.0 - sell_cost_rate))
+                gross = pos["qty"] * (fill - pos["entry"])
+                exit_fee = pos["qty"] * fill * fee
+                net = gross - exit_fee - pos["entry_fee"]
+                cash += pos["qty"] * fill - exit_fee
+                trades.append({"pnl": net, "reason": reason})
+                if net < 0:
+                    consecutive_losses += 1
+                else:
+                    consecutive_losses = 0
+                pos = None
+                return net
+
+            for i in range(max(first, 101), last):
+                c = candles[i]
+                previous = i - 1
+                bar_day = datetime.fromtimestamp(c["time"]).astimezone().date()
+                if bar_day != active_day:
+                    active_day = bar_day
+                    # Use the prior bar's marked equity as the new day's opening baseline.
+                    daily_start_equity = last_equity
+                    daily_trades = 0
+                    consecutive_losses = 0
+                    daily_blocked = False
+
+                threshold_equity = daily_start_equity * (1.0 - daily_loss_pct / 100.0)
+                exited_this_bar = False
+
+                if pos:
+                    # Candidate downside exits. If a protective stop and daily circuit breaker
+                    # both fall inside the candle, choose the lower (worse) exit price.
+                    downside_exits: list[tuple[float, str]] = []
+                    stop = float(pos["stop"])
+                    if c["open"] <= stop:
+                        downside_exits.append((c["open"], "Gap stop"))
+                    elif c["low"] <= stop:
+                        downside_exits.append((stop, "Protective stop"))
+
+                    daily_price = (threshold_equity - cash) / pos["qty"] if pos["qty"] > 0 else -1.0
+                    if daily_price > 0:
+                        if c["open"] <= daily_price:
+                            downside_exits.append((c["open"], "Daily equity-loss breaker"))
+                        elif c["low"] <= daily_price:
+                            downside_exits.append((daily_price, "Daily equity-loss breaker"))
+
+                    if downside_exits:
+                        exit_price, exit_reason = min(downside_exits, key=lambda x: x[0])
+                        close_at(exit_price, exit_reason)
+                        last_exit = i
+                        exited_this_bar = True
+                        if trades[-1]["reason"] == "Daily equity-loss breaker" or cash <= threshold_equity:
+                            daily_blocked = True
+                        if consecutive_losses >= 2:
+                            daily_blocked = True
+                    else:
+                        take = float(pos["take"])
+                        if c["open"] >= take:
+                            close_at(c["open"], "Gap target")
+                            last_exit = i
+                            exited_this_bar = True
+                        elif c["high"] >= take:
+                            close_at(take, "Target")
+                            last_exit = i
+                            exited_this_bar = True
+                        else:
+                            prev_defensive = (
+                                ind["ema12"][previous] < ind["ema26"][previous]
+                                or candles[previous]["close"] < ind["ema50"][previous]
+                            )
+                            if prev_defensive:
+                                close_at(c["open"], "Trend exit at next open")
+                                last_exit = i
+                                exited_this_bar = True
+                            else:
+                                pos["high"] = max(pos["high"], c["high"])
+                                atr_now = ind["atr14"][i]
+                                if finite_positive(atr_now):
+                                    # This stop change is only active from the following candle.
+                                    pos["stop"] = max(pos["stop"], pos["high"] - 2.5 * atr_now)
+
+                if pos is None and not exited_this_bar:
+                    if cash <= threshold_equity:
+                        daily_blocked = True
+                    if consecutive_losses >= 2:
+                        daily_blocked = True
+                    if not daily_blocked and daily_trades < 3 and i - last_exit >= 8:
+                        setup, reason = entry_setup_at(candles, ind, previous)
+                        atr_prev = ind["atr14"][previous]
+                        if setup and finite_positive(atr_prev):
+                            buy = c["open"] * (1.0 + buy_cost_rate)
+                            stop_distance = max(2.5 * atr_prev, buy * 0.008)
+                            stop = buy - stop_distance
+                            risk_cash = cash * risk_pct
+                            risk_per_btc = stop_distance + stop * sell_cost_rate + (buy + stop) * fee
+                            qty = min(
+                                risk_cash / risk_per_btc,
+                                cash * position_cap / buy,
+                                cash / (buy * (1.0 + fee)),
+                            ) if risk_per_btc > 0 else 0.0
+                            if finite_positive(qty):
+                                cost = qty * buy
+                                entry_fee = cost * fee
+                                cash -= cost + entry_fee
+                                pos = {"qty": qty, "entry": buy, "entry_fee": entry_fee,
+                                       "stop": stop, "take": buy + 3.5 * atr_prev, "high": buy}
+                                daily_trades += 1
+                                # A new position may hit a stop/target in its entry candle.
+                                # If both are touched, stop wins because OHLC has no path detail.
+                                entry_exits: list[tuple[float, str]] = []
+                                if c["open"] <= stop:
+                                    entry_exits.append((c["open"], "Entry gap stop"))
+                                elif c["low"] <= stop:
+                                    entry_exits.append((stop, "Entry-bar stop"))
+                                entry_daily_price = (threshold_equity - cash) / qty if qty > 0 else -1.0
+                                if entry_daily_price > 0:
+                                    if c["open"] <= entry_daily_price:
+                                        entry_exits.append((c["open"], "Entry daily-loss breaker"))
+                                    elif c["low"] <= entry_daily_price:
+                                        entry_exits.append((entry_daily_price, "Entry daily-loss breaker"))
+                                if entry_exits:
+                                    exit_price, exit_reason = min(entry_exits, key=lambda x: x[0])
+                                    close_at(exit_price, exit_reason)
+                                    last_exit = i
+                                    exited_this_bar = True
+                                    if "daily-loss" in exit_reason or cash <= threshold_equity:
+                                        daily_blocked = True
+                                    if consecutive_losses >= 2:
+                                        daily_blocked = True
+                                elif c["open"] >= pos["take"]:
+                                    close_at(c["open"], "Entry gap target")
+                                    last_exit = i
+                                    exited_this_bar = True
+                                elif c["high"] >= pos["take"]:
+                                    close_at(pos["take"], "Entry-bar target")
+                                    last_exit = i
+                                    exited_this_bar = True
+
+                mark = c["close"]
+                equity = cash + (pos["qty"] * mark if pos else 0.0)
+                if equity <= threshold_equity:
+                    # If the position is still open, the intrabar daily threshold should already
+                    # have been caught by the candle low; this guard blocks later entries.
+                    daily_blocked = True
+                curve.append(equity)
+                peak = max(peak, equity)
+                max_dd = max(max_dd, (peak - equity) / peak * 100.0 if peak > 0 else 0.0)
+                last_equity = equity
+
+            if pos:
+                final_price = candles[last - 1]["close"]
+                close_at(final_price, "End of test window")
+                last_exit = last - 1
+                if curve:
+                    curve[-1] = cash
+                if peak > 0:
+                    max_dd = max(max_dd, (peak - cash) / peak * 100.0)
+            wins = [t for t in trades if t["pnl"] > 0]
+            losses = [t for t in trades if t["pnl"] < 0]
+            gross_profit = sum(t["pnl"] for t in wins)
+            gross_loss = abs(sum(t["pnl"] for t in losses))
+            return {
+                "final": cash, "return_pct": (cash / STARTING_BALANCE - 1) * 100.0,
+                "max_dd": max_dd, "trades": trades, "count": len(trades),
+                "win_rate": len(wins) / len(trades) * 100 if trades else 0.0,
+                "profit_factor": gross_profit / gross_loss if gross_loss else (float("inf") if gross_profit else 0.0),
+                "curve": curve,
+            }
+
+        full = simulate(101, len(candles))
+        oos = simulate(split, len(candles))
+        full.update({"initial": STARTING_BALANCE, "first": candles[0]["time"], "last": candles[-1]["time"],
+                     "out_sample_return": oos["return_pct"], "out_sample_count": oos["count"],
+                     "out_sample_max_dd": oos["max_dd"], "split_index": split})
+        return full
+
+    def show_backtest(self, result: dict[str, Any], interval_name: str, count: int) -> None:
+        self.backtest_result = result
+        values = {"Net return": (fmt_pct(result["return_pct"]), f"Ending {fmt_eur(result['final'])}"),
+                  "Max drawdown": (f"-{result['max_dd']:.2f}%", "Peak-to-trough decline"),
+                  "Closed trades": (str(result["count"]), "Including end-of-sample close"),
+                  "Win rate": (f"{result['win_rate']:.1f}%", "Winning trades / all closed trades"),
+                  "Profit factor": ("∞" if math.isinf(result["profit_factor"]) else f"{result['profit_factor']:.2f}", "Gross wins / gross losses")}
+        for k,(v,s) in values.items(): self.bt_cards[k][0].config(text=v, fg=GREEN if (k=="Net return" and result["return_pct"]>=0) else RED if k in ("Net return","Max drawdown") else TEXT); self.bt_cards[k][1].config(text=s)
+        self.bt_chart.set_values(result["curve"])
+        start = datetime.fromtimestamp(result["first"]).strftime("%d %b %Y")
+        end = datetime.fromtimestamp(result["last"]).strftime("%d %b %Y")
+        self.bt_detail.config(text=(f"Test window: {start} → {end} · {count} closed candles · {interval_name}. Full-window return {fmt_pct(result['return_pct'])}; chronological 30% holdout return {fmt_pct(result['out_sample_return'])} across {result['out_sample_count']} trades (holdout max drawdown {result['out_sample_max_dd']:.2f}%). "
+            f"Starting virtual balance €1,000. Fees {self.account.fee_pct:.2f}% and slippage {self.account.slippage_pct:.2f}% per side; OHLC-only backtests also assume the maximum allowed spread because historical bid/ask quotes are unavailable. Signals use a closed candle and execute no earlier than the next candle open. Intrabar stop/target ambiguity assumes the worse outcome. Historical results are not predictions."))
+        self.backtest_status.config(text="Backtest complete · historical only")
+
+
+def main() -> None:
+    try:
+        app = App()
+        app.mainloop()
+    except tk.TclError as exc:
+        raise SystemExit(f"Could not start Tkinter UI: {exc}\nInstall Tkinter with: sudo apt install python3-tk")
+
+
+if __name__ == "__main__":
+    main()
