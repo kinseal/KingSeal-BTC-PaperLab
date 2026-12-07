@@ -1,8 +1,8 @@
-# KingSeal BTC PaperLab 1.2.0
+# KingSeal BTC PaperLab 1.2.1
 
 A lightweight Linux desktop BTC/EUR paper-trading lab. It uses public Kraken market data, needs no exchange account or API key, and has no real-order route. The user interface is native Tkinter with a dark, layered, glass-inspired navy/blue design. A global scroll area makes every page and the full Settings page reachable on smaller laptop screens.
 
-## What's new in 1.2.0
+## What's new in 1.2.1
 
 - Scrollable workspace with mouse-wheel, touchpad, Page Up and Page Down support.
 - Refreshed desktop UI: deeper navy/blue surfaces, clearer navigation, styled data tables and scrollbars, stronger visual hierarchy and a dedicated updater panel at the top of Settings.

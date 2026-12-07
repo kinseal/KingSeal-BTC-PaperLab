@@ -25,7 +25,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 APP_NAME = "KingSeal BTC PaperLab"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 STATE_SCHEMA_VERSION = 2
 UPDATE_ASSET_NAME = "KingSeal_BTC_PaperLab.zip"
 DEFAULT_UPDATE_REPO = "kinseal/KingSeal-BTC-PaperLab"
