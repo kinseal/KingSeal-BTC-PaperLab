@@ -3,7 +3,7 @@ set -euo pipefail
 SOURCE_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="${KINGSEAL_APP_DIR:-$HOME/.local/opt/kingseal-btc-paperlab}"
 APP_ID="kingseal-btc-paperlab"
-APP_NAME="KingSeal BTC PaperLab"
+APP_NAME="KingSeal Crypto PaperLab"
 APP_ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 APP_LAUNCHER_DIR="$HOME/.local/share/applications"
 

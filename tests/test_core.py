@@ -49,10 +49,10 @@ class PaperLabTests(unittest.TestCase):
         acct = main.PaperAccount()
         self.assertFalse(acct.bot_running)
         self.assertEqual(acct.cash, 1000.0)
-        self.assertEqual(acct.max_risk_pct, 0.25)
-        self.assertEqual(acct.max_position_pct, 15.0)
-        self.assertEqual(acct.daily_loss_pct, 1.0)
-        self.assertEqual(acct.max_trades_per_day, 3)
+        self.assertEqual(acct.max_risk_pct, 0.90)
+        self.assertEqual(acct.max_position_pct, 25.0)
+        self.assertEqual(acct.daily_loss_pct, 4.0)
+        self.assertEqual(acct.max_trades_per_day, 8)
         self.assertEqual(main.DEFAULT_INTERVAL, 1)
         self.assertEqual(main.INTERVALS["1m"], 1)
 
@@ -67,7 +67,7 @@ class PaperLabTests(unittest.TestCase):
 
     def test_entry_rejected_when_spread_is_too_wide(self):
         acct = main.PaperAccount()
-        message = acct.open_position(100.0, 1.0, "test", spread_pct=0.16)
+        message = acct.open_position(100.0, 1.0, "test", spread_pct=0.30)
         self.assertIn("spread", message.lower())
         self.assertIsNone(acct.position)
         self.assertEqual(acct.cash, 1000.0)
@@ -79,7 +79,7 @@ class PaperLabTests(unittest.TestCase):
         pos = acct.position
         self.assertIsNotNone(pos)
         assert pos is not None
-        self.assertLessEqual(pos["qty"] * pos["entry"], 1000.0 * 0.15 * 1.001)
+        self.assertLessEqual(pos["qty"] * pos["entry"], 1000.0 * 0.25 * 1.001)
         close = acct.close_position(95.0, "test exit", 1060)
         self.assertIn("net P/L", close)
         self.assertEqual(len(acct.trades), 1)
@@ -97,7 +97,7 @@ class PaperLabTests(unittest.TestCase):
         }
         acct.cash = 800.0
         acct.daily_start_equity = 1000.0
-        self.assertTrue(acct.daily_limit_hit(90.0))
+        self.assertTrue(acct.daily_limit_hit(70.0))
 
     def test_public_kraken_requests_are_rate_limited(self):
         class FakeResponse:
@@ -273,6 +273,36 @@ class PaperLabTests(unittest.TestCase):
         self.assertTrue(setup, reason)
         self.assertIn("pullback reclaim", reason)
 
+    def test_resolve_eur_crypto_pairs_uses_online_allowlisted_markets(self):
+        catalog = {
+            "XXBTZEUR": {"altname": "XBTEUR", "wsname": "XBT/EUR", "status": "online"},
+            "XETHZEUR": {"altname": "ETHEUR", "wsname": "ETH/EUR", "status": "online"},
+            "SOLEUR": {"altname": "SOLEUR", "wsname": "SOL/EUR", "status": "online"},
+            "XXRPZEUR": {"altname": "XRPEUR", "wsname": "XRP/EUR", "status": "online"},
+            "ADAEUR": {"altname": "ADAEUR", "wsname": "ADA/EUR", "status": "online"},
+            "XDGZEUR": {"altname": "XDGEUR", "wsname": "XDG/EUR", "status": "online"},
+            "XXBTZUSD": {"altname": "XBTUSD", "wsname": "XBT/USD", "status": "online"},
+            "XLTCZEUR": {"altname": "LTCEUR", "wsname": "LTC/EUR", "status": "online"},
+            "XETHZEUR_DISABLED": {"altname": "ETHEUR2", "wsname": "ETH/EUR", "status": "cancel_only"},
+        }
+        resolved = main.resolve_eur_crypto_pairs(catalog)
+        self.assertEqual(set(resolved), {"BTC", "ETH", "SOL", "XRP", "ADA", "DOGE"})
+        self.assertEqual(resolved["BTC"]["pair"], "XBTEUR")
+        self.assertEqual(resolved["DOGE"]["pair"], "XDGEUR")
+
+    def test_open_position_records_the_selected_altcoin(self):
+        acct = main.PaperAccount()
+        message = acct.open_position(100.0, 1.0, "ranked setup", spread_pct=0.05,
+                                    candle_time=1_700_000_000, asset_symbol="SOL", asset_name="Solana")
+        self.assertIn("SOL", message)
+        self.assertEqual(acct.position["asset_symbol"], "SOL")
+        self.assertEqual(acct.position["asset_name"], "Solana")
+        blocked = acct.open_position(50.0, 0.5, "second setup", spread_pct=0.05,
+                                     candle_time=1_700_000_060, asset_symbol="ETH", asset_name="Ethereum")
+        self.assertIn("already open", blocked.lower())
+        acct.close_position(101.0, "test exit", 1_700_000_060)
+        self.assertEqual(acct.trades[-1]["asset_symbol"], "SOL")
+
     def test_entry_is_blocked_without_trend_strength_or_macd_confirmation(self):
         candles = self.sample_candles(120)
         ind = {
@@ -304,7 +334,7 @@ class PaperLabTests(unittest.TestCase):
         acct.bot_running = True
         candles = self.sample_candles(120)
         ind = main.calculate_indicators(candles)
-        msg = acct.evaluate(90.0, candles[-1], ind, candles, bid=90.0, ask=90.1, spread_pct=0.11)
+        msg = acct.evaluate(70.0, candles[-1], ind, candles, bid=70.0, ask=70.1, spread_pct=0.14)
         self.assertIn("Daily equity-loss circuit breaker", msg)
         self.assertIsNone(acct.position)
         self.assertFalse(acct.bot_running)
@@ -439,7 +469,7 @@ class UpdaterTests(unittest.TestCase):
                     zf.write(root / name, name)
             staging = Path(td) / "staging"
             staging.mkdir()
-            written = updater._extract_allowlisted(archive, staging, "1.4.0")
+            written = updater._extract_allowlisted(archive, staging, "1.5.0")
             self.assertTrue(updater.REQUIRED_FILES.issubset(written))
 
 

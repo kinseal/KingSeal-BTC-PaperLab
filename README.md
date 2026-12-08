@@ -1,6 +1,14 @@
-# KingSeal BTC PaperLab 1.4.0
+# KingSeal Crypto PaperLab 1.5.0
 
-A lightweight Linux desktop BTC/EUR paper-trading lab. It uses public Kraken market data, needs no exchange account or API key, and has no real-order route. The user interface is native Tkinter with a dark, layered, glass-inspired navy/blue design. A global scroll area makes every page and the full Settings page reachable on smaller laptop screens.
+A lightweight Linux desktop multi-crypto EUR paper-trading lab. It uses public Kraken market data, needs no exchange account or API key, and has no real-order route. The user interface is native Tkinter with a dark, layered, glass-inspired navy/blue design. A global scroll area makes every page and the full Settings page reachable on smaller laptop screens.
+
+## What's new in 1.5.0
+
+- Aggressive PAPER profile: 0.90% planned equity risk per trade, up to 25% position notional, 4% daily pause limit and up to 8 trade entries per day. These settings apply to virtual trading only.
+- Scans active Kraken EUR markets for BTC, ETH, SOL, XRP, ADA and DOGE using a batched ticker request and sequential 1-minute OHLC requests.
+- Scores every available coin setup and chooses the strongest one; only one position may be open at a time to avoid stacking correlated altcoin risk.
+- Adds a clickable multi-crypto watchlist, selected-coin chart, coin-aware paper position and trade journal, and per-coin candle/cooldown tracking.
+- Backtests can select the asset and use the configured paper risk limits.
 
 ## What's new in 1.4.0
 
@@ -85,7 +93,7 @@ It runs compile checks and unit tests, then creates `dist/KingSeal_BTC_PaperLab.
 
 ## Strategy outline
 
-The bot evaluates closed one-minute BTC/EUR candles by default. It can trigger on a recent EMA 12/26 bullish cross, a pullback reclaim or a short-range breakout while price and moving averages remain in an aligned uptrend. It scores seven momentum confirmations and requires at least four, while still applying volatility, volume, spread, fee/target, daily-loss and position-sizing gates. It reports why a setup is waiting or rejected. Entries are long-only; a signal is not a forecast.
+The bot scans active BTC, ETH, SOL, XRP, ADA and DOGE EUR spot pairs on closed one-minute candles, then ranks valid setups and opens the strongest eligible one. It can trigger on a recent EMA 12/26 bullish cross, a pullback reclaim or a short-range breakout while price and moving averages remain in an aligned uptrend. It scores seven momentum confirmations and requires at least four, while still applying volatility, volume, spread, fee/target, daily-loss and position-sizing gates. It reports why a setup is waiting or rejected. Entries are long-only; a signal is not a forecast.
 
 Default simulation guardrails:
 
