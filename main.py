@@ -25,14 +25,14 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 APP_NAME = "KingSeal BTC PaperLab"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 STATE_SCHEMA_VERSION = 2
 UPDATE_ASSET_NAME = "KingSeal_BTC_PaperLab.zip"
 DEFAULT_UPDATE_REPO = "kinseal/KingSeal-BTC-PaperLab"
 API_BASE = "https://api.kraken.com/0/public"
 PAIR = "XBTEUR"
 POLL_SECONDS = 30
-DEFAULT_INTERVAL = 60
+DEFAULT_INTERVAL = 1
 STARTING_BALANCE = 1000.0
 # Kraken asks public REST market-data clients to stay at or below one request/second.
 _KRAKEN_REQUEST_LOCK = threading.Lock()
@@ -382,56 +382,96 @@ def calculate_indicators(candles: list[dict[str, float]]) -> dict[str, list[floa
 
 
 def entry_setup_at(candles: list[dict[str, float]], ind: dict[str, list[float]], i: int) -> tuple[bool, str]:
-    """Selective one-shot BTC long setup using completed candles only.
+    """Score a completed-candle BTC long setup for the 1-minute paper engine.
 
-    This is a deterministic rule engine, not a prediction model. It intentionally
-    prefers no trade over a low-quality setup and reports every failed gate.
+    A setup may be triggered by a recent bullish EMA cross, a pullback reclaim,
+    or a short-range breakout in an aligned uptrend. This is a deterministic
+    rules engine, not a prediction model or a guarantee of profitable trades.
     """
     if i < 100:
         return False, "Waiting for 100 closed candles to warm up trend indicators."
     required = ("ema12", "ema26", "ema50", "rsi14", "atr14", "adx14", "macd_hist")
     if any(key not in ind or len(ind[key]) <= i for key in required):
         return False, "Indicator data is incomplete; new entries are blocked."
+
     candle = candles[i]
-    prev_fast, fast = ind["ema12"][i - 1], ind["ema12"][i]
-    prev_slow, slow = ind["ema26"][i - 1], ind["ema26"][i]
-    trend = ind["ema50"][i]
+    previous = candles[i - 1]
+    fast, slow, trend = ind["ema12"][i], ind["ema26"][i], ind["ema50"][i]
+    prev_fast = ind["ema12"][i - 1]
     price = candle["close"]
     rsi_value = ind["rsi14"][i]
     atr_value = ind["atr14"][i]
     adx_value = ind["adx14"][i]
-    macd_now = ind["macd_hist"][i]
-    macd_prev = ind["macd_hist"][i - 1]
-    atr_pct = atr_value / price * 100 if price > 0 else 0.0
-    ema50_rising = trend > ind["ema50"][i - 5]
+    macd_now, macd_prev = ind["macd_hist"][i], ind["macd_hist"][i - 1]
+    if not finite_positive(price) or not finite_positive(atr_value):
+        return False, "Price or ATR is invalid; entry blocked."
+
+    atr_pct = atr_value / price * 100.0
+    slope_index = max(0, i - 5)
+    ema50_rising = trend >= ind["ema50"][slope_index] * 0.9995
     volume_window = [c["volume"] for c in candles[max(0, i - 20):i]]
     avg_volume = sum(volume_window) / len(volume_window) if volume_window else 0.0
-    volume_ok = avg_volume <= 0 or candle["volume"] >= avg_volume * 0.70
+    volume_ok = avg_volume <= 0 or candle["volume"] >= avg_volume * 0.35
+
     candle_range = max(candle["high"] - candle["low"], 1e-12)
     close_location = (price - candle["low"]) / candle_range
-    extension_atr = (price - slow) / atr_value if atr_value > 0 else float("inf")
-    crossed_up = prev_fast <= prev_slow and fast > slow
+    bullish_close = candle["close"] > candle["open"] and close_location >= 0.45
+    extension_atr = (price - slow) / atr_value
+
+    cross_start = max(1, i - 4)
+    recent_cross = any(
+        ind["ema12"][j - 1] <= ind["ema26"][j - 1]
+        and ind["ema12"][j] > ind["ema26"][j]
+        for j in range(cross_start, i + 1)
+    )
+    pullback_reclaim = (
+        fast > slow
+        and price > fast
+        and bullish_close
+        and (
+            previous["close"] <= prev_fast
+            or candle["low"] <= fast - 0.15 * atr_value
+        )
+    )
+    prior_highs = [c["high"] for c in candles[max(0, i - 8):i]]
+    breakout = bool(prior_highs) and price > max(prior_highs) and close_location >= 0.60
+    trigger = recent_cross or pullback_reclaim or breakout
+
+    macd_ok = macd_now >= macd_prev or macd_now > 0.0
+    # Seven soft confirmations; four must pass. Hard risk/quality gates below
+    # still apply, so a score can never override an invalid quote or trend.
+    score_checks = [
+        ema50_rising,
+        45.0 <= rsi_value <= 70.0,
+        adx_value >= 14.0,
+        macd_now > 0.0,
+        avg_volume <= 0 or candle["volume"] >= avg_volume * 0.70,
+        close_location >= 0.60,
+        extension_atr <= 1.60,
+    ]
+    score = sum(1 for passed in score_checks if passed)
+    minimum_score = 4
+
     filters = [
-        (crossed_up, "No fresh EMA 12/26 bullish crossover."),
-        (price > trend and slow > trend, "Trend is not aligned above EMA 50."),
-        (ema50_rising, "EMA 50 is not rising."),
-        (50.0 <= rsi_value <= 66.0 and rsi_value >= ind["rsi14"][i - 2], "RSI is outside the 50–66 band or momentum is fading."),
-        (18.0 <= adx_value <= 55.0, "ADX does not confirm a usable trend (required 18–55)."),
-        (macd_now > 0 and macd_now >= macd_prev, "MACD histogram is not positive and improving."),
-        (0.28 <= atr_pct <= 3.0, "Volatility is too low or too high for the cost-aware stop/target model."),
-        (extension_atr <= 1.8, "Price is too extended above EMA 26; the bot will not chase."),
-        (candle["close"] >= candle["open"] and close_location >= 0.55, "Latest closed candle lacks bullish close confirmation."),
-        (volume_ok, "Volume is weak versus its recent average."),
+        (trigger, "No recent bullish cross, pullback reclaim or range breakout."),
+        (price > trend and fast > slow, "Price/EMA trend is not aligned above EMA 50."),
+        (40.0 <= rsi_value <= 76.0, f"RSI {rsi_value:.1f} is outside the 40–76 entry band."),
+        (adx_value >= 10.0, f"ADX {adx_value:.1f} is too weak (minimum 10)."),
+        (macd_ok, "MACD histogram is negative and still falling."),
+        (0.025 <= atr_pct <= 1.50, f"One-minute volatility is outside 0.025–1.50% (ATR {atr_pct:.3f}%)."),
+        (extension_atr <= 2.50, "Price is too far above EMA 26; the bot will not chase."),
+        (bullish_close, "Latest closed candle has no bullish close confirmation."),
+        (volume_ok, "Volume is unusually weak versus its recent average."),
+        (score >= minimum_score, f"Only {score}/7 momentum confirmations passed; at least {minimum_score}/7 are required."),
     ]
     failed = [reason for ok, reason in filters if not ok]
-    passed = len(filters) - len(failed)
     if failed:
-        return False, f"Confluence {passed}/{len(filters)}. " + " ".join(failed[:3])
+        return False, f"Entry score {score}/7. " + " ".join(failed[:3])
+    trigger_name = "EMA cross" if recent_cross else "pullback reclaim" if pullback_reclaim else "range breakout"
     return True, (
-        f"Confluence {passed}/{len(filters)}: fresh EMA crossover, rising EMA 50, RSI, ADX, "
-        "positive MACD, ATR, non-extended price, bullish candle and volume. Rule-based setup only; not a forecast."
+        f"BUY setup · {trigger_name} · score {score}/7. Trend, momentum and candle checks align. "
+        "Paper simulation only; this is not a forecast."
     )
-
 
 def strategy_signal(candles: list[dict[str, float]], ind: dict[str, list[float]]) -> tuple[str, str, float]:
     i = len(candles) - 1
@@ -469,7 +509,7 @@ class PaperAccount:
         self.fee_pct = 0.26
         self.slippage_pct = 0.05
         self.max_spread_pct = 0.15
-        self.cooldown_candles = 8
+        self.cooldown_candles = 4
         self.max_trades_per_day = 3
         self.max_consecutive_losses = 2
         self.last_processed_candle = 0.0
@@ -623,7 +663,11 @@ class PaperAccount:
             return "No entry: consecutive-loss circuit breaker is active."
 
         equity = self.equity(price)
-        stop_distance = max(atr_value * 2.5, price * 0.008)
+        # Short-timeframe risk distances include a minimum buffer so fees do not
+        # dominate every trade. The target must still clear estimated round-trip
+        # costs and provide enough reward relative to the stop.
+        stop_distance = max(atr_value * 2.0, price * 0.0035)
+        expected_target_distance = max(atr_value * 8.0, price * 0.022)
         stop = price - stop_distance
         if stop <= 0:
             return "No entry: calculated stop price is invalid."
@@ -635,11 +679,12 @@ class PaperAccount:
         spread_rate = spread_pct / 100.0
         risk_per_btc = stop_distance + (entry + stop) * (fee_rate + slip_rate) + entry * spread_rate
         estimated_round_trip_cost = price * (2.0 * (self.fee_pct + self.slippage_pct) + spread_pct) / 100.0
-        expected_target_distance = atr_value * 3.5
-        if expected_target_distance <= estimated_round_trip_cost * 1.25:
-            return "No entry: the ATR target is too small to clear estimated fees, slippage and spread."
-        if expected_target_distance < stop_distance * 1.2:
-            return "No entry: expected reward is too small relative to stop distance."
+        net_reward_distance = expected_target_distance - estimated_round_trip_cost
+        net_risk_distance = stop_distance + estimated_round_trip_cost
+        if net_reward_distance <= 0:
+            return "No entry: target does not cover estimated round-trip costs."
+        if net_reward_distance < net_risk_distance * 1.15:
+            return "No entry: projected reward after costs is below 1.15× planned risk."
         if risk_per_btc <= 0:
             return "No entry: calculated risk per BTC is invalid."
         qty_by_risk = risk_cash / risk_per_btc
@@ -652,7 +697,7 @@ class PaperAccount:
         entry_fee = cost * fee_rate
         if cost + entry_fee > self.cash + 1e-8:
             return "No entry: virtual cash check failed."
-        take = entry + atr_value * 3.5
+        take = entry + expected_target_distance
         self.cash -= cost + entry_fee
         self.position = {
             "qty": qty, "entry": entry, "stop": entry - stop_distance,
@@ -730,6 +775,11 @@ class PaperAccount:
                 return breaker
 
         if candle_time <= self.last_processed_candle:
+            return None
+        # While flat and paused, do not consume the latest closed candle. This
+        # lets Start/Resume evaluate the still-current setup instead of missing
+        # a one-minute signal simply because the app was waiting for the user.
+        if not self.position and not self.bot_running:
             return None
         self.last_processed_candle = candle_time
         msg = None
@@ -883,7 +933,7 @@ class App(tk.Tk):
         except tk.TclError:
             pass
         self.account = PaperAccount()
-        self.interval_name = "15m"
+        self.interval_name = "1m"
         self.ticker: dict[str, Any] = {}
         self.candles: list[dict[str, float]] = []
         self.ind: dict[str, list[float]] = {}
@@ -1424,6 +1474,10 @@ class App(tk.Tk):
         msg = self.account.evaluate(price, candles[-1], self.ind, candles, bid=bid, ask=ask, spread_pct=spread_pct)
         if msg:
             self.activity_text.config(text=f"{datetime.now().astimezone().strftime('%H:%M:%S')}  ·  {msg}")
+        else:
+            state = "RUNNING" if self.account.bot_running else "PAUSED"
+            signal, reason, _strength = strategy_signal(self.candles, self.ind)
+            self.activity_text.config(text=f"{state} · 1m closed candle · {signal} · {reason}")
         self.refresh_header(); self.update_paper_page()
 
     def market_failure(self, error: str) -> None:
@@ -1485,7 +1539,22 @@ class App(tk.Tk):
             messagebox.showwarning("Daily limit reached", "The daily mark-to-market equity-loss limit has been reached. The bot cannot resume until the next local day."); return
         if self.account.consecutive_losses >= self.account.max_consecutive_losses:
             messagebox.showwarning("Risk circuit breaker", "The consecutive-loss circuit breaker is active. The bot is paused until the next local day."); return
-        self.account.bot_running = True; self.account.save(); self.activity_text.config(text="Paper bot resumed. It will evaluate closed candles and monitor virtual stops. No real orders are possible.")
+        self.account.bot_running = True
+        self.account.save()
+        self.activity_text.config(text="Paper bot resumed. Evaluating the current 1-minute setup and monitoring virtual stops. No real orders are possible.")
+        # Evaluate immediately on resume so a valid setup on the latest closed
+        # one-minute candle is not delayed until the next polling cycle.
+        if self.ticker and self.candles and self.ind:
+            price = float(self.ticker["c"][0])
+            bid = float(self.ticker["b"][0])
+            ask = float(self.ticker["a"][0])
+            spread_pct = (ask - bid) / price * 100.0 if price > 0 else 999.0
+            msg = self.account.evaluate(price, self.candles[-1], self.ind, self.candles,
+                                        bid=bid, ask=ask, spread_pct=spread_pct)
+            if msg:
+                self.activity_text.config(text=f"{datetime.now().astimezone().strftime('%H:%M:%S')} · {msg}")
+            self.update_paper_page()
+            self.update_dashboard_paper_values()
         self.refresh_header()
 
     def pause_bot(self) -> None:
@@ -1816,12 +1885,17 @@ class App(tk.Tk):
                         daily_blocked = True
                     if consecutive_losses >= 2:
                         daily_blocked = True
-                    if not daily_blocked and daily_trades < 3 and i - last_exit >= 8:
+                    if not daily_blocked and daily_trades < 3 and i - last_exit >= 4:
                         setup, reason = entry_setup_at(candles, ind, previous)
                         atr_prev = ind["atr14"][previous]
                         if setup and finite_positive(atr_prev):
                             buy = c["open"] * (1.0 + buy_cost_rate)
-                            stop_distance = max(2.5 * atr_prev, buy * 0.008)
+                            stop_distance = max(2.0 * atr_prev, buy * 0.0035)
+                            target_distance = max(8.0 * atr_prev, buy * 0.022)
+                            round_trip_cost_distance = buy * (
+                                2.0 * (self.account.fee_pct + self.account.slippage_pct)
+                                + min(self.account.max_spread_pct, 0.15)
+                            ) / 100.0
                             stop = buy - stop_distance
                             risk_cash = cash * risk_pct
                             risk_per_btc = stop_distance + stop * sell_cost_rate + (buy + stop) * fee
@@ -1830,12 +1904,15 @@ class App(tk.Tk):
                                 cash * position_cap / buy,
                                 cash / (buy * (1.0 + fee)),
                             ) if risk_per_btc > 0 else 0.0
-                            if finite_positive(qty):
+                            net_reward_distance = target_distance - round_trip_cost_distance
+                            net_risk_distance = stop_distance + round_trip_cost_distance
+                            if (finite_positive(qty) and net_reward_distance > 0
+                                    and net_reward_distance >= net_risk_distance * 1.15):
                                 cost = qty * buy
                                 entry_fee = cost * fee
                                 cash -= cost + entry_fee
                                 pos = {"qty": qty, "entry": buy, "entry_fee": entry_fee,
-                                       "stop": stop, "take": buy + 3.5 * atr_prev, "high": buy}
+                                       "stop": stop, "take": buy + target_distance, "high": buy}
                                 daily_trades += 1
                                 # A new position may hit a stop/target in its entry candle.
                                 # If both are touched, stop wins because OHLC has no path detail.

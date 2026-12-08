@@ -53,6 +53,8 @@ class PaperLabTests(unittest.TestCase):
         self.assertEqual(acct.max_position_pct, 15.0)
         self.assertEqual(acct.daily_loss_pct, 1.0)
         self.assertEqual(acct.max_trades_per_day, 3)
+        self.assertEqual(main.DEFAULT_INTERVAL, 1)
+        self.assertEqual(main.INTERVALS["1m"], 1)
 
     def test_adx_and_macd_indicators_are_finite_and_aligned(self):
         candles = self.sample_candles(260)
@@ -181,8 +183,8 @@ class PaperLabTests(unittest.TestCase):
         for n in range(1, 10):
             prev = candles[-1]
             close = 100.0 + n * 0.02
-            candles.append({"time": prev["time"] + 60, "open": close - 0.02,
-                            "high": close + 0.2, "low": close - 0.2,
+            candles.append({"time": prev["time"] + 60, "open": close - 0.01,
+                            "high": close + 0.2, "low": close - 0.01,
                             "close": close, "volume": 10.0})
             for key, value in (("ema12", 100.0 + n * 0.01), ("ema26", 99.5),
                                ("ema50", 99.0), ("rsi14", 55.0), ("atr14", 1.0),
@@ -220,10 +222,56 @@ class PaperLabTests(unittest.TestCase):
         setup, _reason = main.entry_setup_at(candles, ind, 119)
         self.assertTrue(setup)
         # Same bullish regime is not a second crossover.
-        ind["ema12"][118] = 100.0
+        ind["ema12"][114:119] = [100.0] * 5
+        candles[119].update({"open": 100.0, "close": 100.1, "low": 100.0, "high": 100.2})
         setup_again, reason = main.entry_setup_at(candles, ind, 119)
         self.assertFalse(setup_again)
-        self.assertIn("crossover", reason.lower())
+        self.assertIn("cross", reason.lower())
+
+    def test_paused_bot_does_not_consume_a_live_one_minute_setup(self):
+        acct = main.PaperAccount()
+        candles = self.sample_candles(120)
+        ind = {
+            "ema12": [99.0] * 120, "ema26": [99.5] * 120,
+            "ema50": [98.0] * 120, "rsi14": [55.0] * 120,
+            "atr14": [1.0] * 120, "adx14": [25.0] * 120,
+            "macd_hist": [0.4] * 120,
+        }
+        ind["ema12"][118] = 99.0; ind["ema26"][118] = 99.5
+        ind["ema12"][119] = 100.0; ind["ema26"][119] = 99.5
+        ind["ema50"][115] = 98.0; ind["ema50"][119] = 99.0
+        ind["macd_hist"][119] = 0.5
+        candles[119].update({"open": 99.9, "close": 100.0, "low": 99.7,
+                             "high": 100.1, "volume": 10.0})
+
+        self.assertFalse(acct.bot_running)
+        paused = acct.evaluate(100.0, candles[-1], ind, candles,
+                               bid=99.99, ask=100.01, spread_pct=0.02)
+        self.assertIsNone(paused)
+        self.assertEqual(acct.last_processed_candle, 0.0)
+        self.assertIsNone(acct.position)
+
+        acct.bot_running = True
+        resumed = acct.evaluate(100.0, candles[-1], ind, candles,
+                                bid=99.99, ask=100.01, spread_pct=0.02)
+        self.assertIn("Paper BUY", resumed)
+        self.assertIsNotNone(acct.position)
+
+    def test_pullback_reclaim_can_enter_without_a_new_ema_cross(self):
+        candles = self.sample_candles(120)
+        ind = {
+            "ema12": [100.0] * 120, "ema26": [99.5] * 120,
+            "ema50": [98.0] * 120, "rsi14": [55.0] * 120,
+            "atr14": [1.0] * 120, "adx14": [25.0] * 120,
+            "macd_hist": [0.5] * 120,
+        }
+        ind["ema50"][115] = 97.5; ind["ema50"][119] = 99.0
+        candles[118]["close"] = 99.8
+        candles[119].update({"open": 99.9, "close": 100.2, "low": 99.5,
+                             "high": 100.3, "volume": 12.0})
+        setup, reason = main.entry_setup_at(candles, ind, 119)
+        self.assertTrue(setup, reason)
+        self.assertIn("pullback reclaim", reason)
 
     def test_entry_is_blocked_without_trend_strength_or_macd_confirmation(self):
         candles = self.sample_candles(120)
@@ -241,8 +289,8 @@ class PaperLabTests(unittest.TestCase):
         ind["macd_hist"][119] = -0.1
         setup, reason = main.entry_setup_at(candles, ind, 119)
         self.assertFalse(setup)
-        self.assertIn("Confluence", reason)
-        self.assertIn("ADX", reason)
+        self.assertIn("Entry score", reason)
+        self.assertIn("MACD", reason)
 
     def test_daily_loss_circuit_closes_position_and_pauses_bot(self):
         acct = main.PaperAccount()
@@ -391,7 +439,7 @@ class UpdaterTests(unittest.TestCase):
                     zf.write(root / name, name)
             staging = Path(td) / "staging"
             staging.mkdir()
-            written = updater._extract_allowlisted(archive, staging, "1.3.0")
+            written = updater._extract_allowlisted(archive, staging, "1.4.0")
             self.assertTrue(updater.REQUIRED_FILES.issubset(written))
 
 

@@ -1,6 +1,14 @@
-# KingSeal BTC PaperLab 1.3.0
+# KingSeal BTC PaperLab 1.4.0
 
 A lightweight Linux desktop BTC/EUR paper-trading lab. It uses public Kraken market data, needs no exchange account or API key, and has no real-order route. The user interface is native Tkinter with a dark, layered, glass-inspired navy/blue design. A global scroll area makes every page and the full Settings page reachable on smaller laptop screens.
+
+## What's new in 1.4.0
+
+- 1-minute candles are the default interval; every current BUY/WAIT/DEFENSIVE evaluation is shown in Bot Activity.
+- Entries can trigger from a recent bullish EMA cross, a confirmed pullback reclaim, or a short-range breakout in an aligned uptrend.
+- Seven momentum confirmations are scored; four must pass, while hard trend, volatility, volume and net reward-after-cost gates remain active.
+- A paused bot no longer consumes the latest closed-candle signal; Start/Resume evaluates the current setup immediately.
+- Live paper execution and chronological backtesting use matching 1-minute stop/target and cost checks.
 
 ## What's new in 1.3.0
 
@@ -77,7 +85,7 @@ It runs compile checks and unit tests, then creates `dist/KingSeal_BTC_PaperLab.
 
 ## Strategy outline
 
-The bot looks for a *fresh* EMA 12/26 bullish crossover on closed BTC/EUR candles. It also checks EMA 50 trend alignment and slope, RSI band and slope, Wilder ADX trend strength, positive/improving MACD histogram, ATR percentage, volume, candle-close quality and distance from EMA 26. Entries are long-only and use simulated spread, fees and slippage. A signal is not a forecast.
+The bot evaluates closed one-minute BTC/EUR candles by default. It can trigger on a recent EMA 12/26 bullish cross, a pullback reclaim or a short-range breakout while price and moving averages remain in an aligned uptrend. It scores seven momentum confirmations and requires at least four, while still applying volatility, volume, spread, fee/target, daily-loss and position-sizing gates. It reports why a setup is waiting or rejected. Entries are long-only; a signal is not a forecast.
 
 Default simulation guardrails:
 
@@ -87,7 +95,7 @@ Default simulation guardrails:
 | Position notional cap | 15% of equity |
 | Daily equity-loss breaker | 1% |
 | Maximum trades per day | 3 |
-| Cooldown after exit | 8 closed candles |
+| Cooldown after exit | 4 closed candles |
 | Loss-streak breaker | 2 consecutive losses |
 | Simulated fee | 0.26% per side |
 | Simulated slippage | 0.05% per side |
