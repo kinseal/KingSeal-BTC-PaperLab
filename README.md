@@ -1,6 +1,15 @@
-# KingSeal Crypto PaperLab 1.5.0
+# KingSeal Crypto PaperLab 1.6.0
 
 A lightweight Linux desktop multi-crypto EUR paper-trading lab. It uses public Kraken market data, needs no exchange account or API key, and has no real-order route. The user interface is native Tkinter with a dark, layered, glass-inspired navy/blue design. A global scroll area makes every page and the full Settings page reachable on smaller laptop screens.
+
+## What's new in 1.6.0
+
+- Looser, still risk-gated 1-minute entries: recent EMA cross, pullback reclaim or 5-candle breakout; three of seven confirmations are required after hard trend, volatility, volume and candle checks.
+- The scanner now reports the strongest coin and the exact reason it is waiting, rather than only showing the currently selected coin.
+- Candle charts use time-aware horizontal spacing, accurate low-price decimal labels, volume bars and optional entry/stop/target levels.
+- Short no-trade gaps are normalized to flat zero-volume candles so indicators and charts do not jump across missing minutes.
+- Market scans refresh every 30 seconds; Kraken requests remain serialized and rate-limited.
+- Live paper execution and backtesting use the same updated stop/target and after-cost reward/risk model.
 
 ## What's new in 1.5.0
 
@@ -38,7 +47,7 @@ A lightweight Linux desktop multi-crypto EUR paper-trading lab. It uses public K
 
 The interface is **glass-inspired**, not true OS-level acrylic blur. Tk does not expose a consistent desktop blur API across Linux window managers. The app deliberately keeps its standard-library Tkinter runtime light for older hardware.
 
-The strategy is a transparent deterministic rule engine, **not an AI model trained on millions of articles**. More indicators and more text do not guarantee a trading edge. The new ADX/MACD/candle filters make the entry rules more selective and easier to audit; they do not prove profitability or eliminate losses. No strategy or software can be guaranteed error-free, profitable, or safe.
+The strategy is a transparent deterministic rule engine, **not an AI model trained on millions of articles**. More indicators and more text do not guarantee a trading edge. The entry rules balance signal frequency with trend, momentum, volatility, volume, execution-cost and position-risk checks; they do not prove profitability or eliminate losses. No strategy or software can be guaranteed error-free, profitable, or safe.
 
 The backtest is a simplified candle-level simulation. It cannot reproduce exact intrabar price paths, order-book queue, exchange latency, market impact or every execution condition. A stop price is not a guaranteed fill price. Historical performance is not a forecast. Kraken's public OHLC endpoint returns at most 720 candles per request, so built-in tests cover limited samples rather than every BTC market regime.
 
@@ -93,21 +102,21 @@ It runs compile checks and unit tests, then creates `dist/KingSeal_BTC_PaperLab.
 
 ## Strategy outline
 
-The bot scans active BTC, ETH, SOL, XRP, ADA and DOGE EUR spot pairs on closed one-minute candles, then ranks valid setups and opens the strongest eligible one. It can trigger on a recent EMA 12/26 bullish cross, a pullback reclaim or a short-range breakout while price and moving averages remain in an aligned uptrend. It scores seven momentum confirmations and requires at least four, while still applying volatility, volume, spread, fee/target, daily-loss and position-sizing gates. It reports why a setup is waiting or rejected. Entries are long-only; a signal is not a forecast.
+The bot scans active BTC, ETH, SOL, XRP, ADA and DOGE EUR spot pairs on closed one-minute candles, then ranks valid setups and opens the strongest eligible one. Triggers are a recent bullish EMA 12/26 cross, a confirmed pullback reclaim or a 5-candle breakout. Three of seven momentum confirmations are required after hard trend, volatility, volume and candle-quality checks. The scanner shows the strongest candidate and its exact wait/rejection reason. Entries are long-only; a signal is not a forecast.
 
 Default simulation guardrails:
 
 | Control | Default |
 |---|---:|
-| Planned risk per trade | 0.25% of equity |
-| Position notional cap | 15% of equity |
-| Daily equity-loss breaker | 1% |
-| Maximum trades per day | 3 |
-| Cooldown after exit | 4 closed candles |
-| Loss-streak breaker | 2 consecutive losses |
+| Planned risk per trade | 0.90% of equity |
+| Position notional cap | 25% of equity |
+| Daily equity-loss breaker | 4% |
+| Maximum trades per day | 8 |
+| Cooldown after exit | 3 closed candles |
+| Loss-streak breaker | 3 consecutive losses |
 | Simulated fee | 0.26% per side |
 | Simulated slippage | 0.05% per side |
-| Maximum spread for a new entry | 0.15% |
+| Maximum spread for a new entry | 0.25% |
 
 These are simulator parameters, not real-money allocation recommendations. Stops, slippage and daily limits cannot prevent all simulated losses.
 

@@ -33,7 +33,7 @@ UPDATABLE_FILES = {
     "main.py", "updater.py", "run.sh", "install_desktop.sh", "README.md", "VERSION", "release.sh", "kingseal-btc-paperlab.png",
 }
 REQUIRED_FILES = {"main.py", "updater.py", "run.sh", "install_desktop.sh", "README.md", "VERSION"}
-USER_AGENT = "KingSeal-Crypto-PaperLab-Updater/1.5.0"
+USER_AGENT = "KingSeal-Crypto-PaperLab-Updater/1.6.0"
 
 
 def validate_repo(repo: str) -> tuple[str, str]:

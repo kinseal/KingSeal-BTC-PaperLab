@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KingSeal BTC PaperLab — lightweight, API-key-free BTC/EUR paper trading lab.
+"""KingSeal Crypto PaperLab — lightweight, API-key-free EUR crypto paper trading lab.
 
 Uses public Kraken market data only. It cannot place real orders.
 Standard library only (Tkinter required for the GUI).
@@ -25,13 +25,13 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 APP_NAME = "KingSeal Crypto PaperLab"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 STATE_SCHEMA_VERSION = 3
 UPDATE_ASSET_NAME = "KingSeal_BTC_PaperLab.zip"
 DEFAULT_UPDATE_REPO = "kinseal/KingSeal-BTC-PaperLab"
 API_BASE = "https://api.kraken.com/0/public"
 PAIR = "XBTEUR"
-POLL_SECONDS = 60
+POLL_SECONDS = 30
 DEFAULT_INTERVAL = 1
 STARTING_BALANCE = 1000.0
 # Kraken asks public REST market-data clients to stay at or below one request/second.
@@ -104,7 +104,7 @@ KNOWLEDGE = [
     },
     {
         "category": "Risk management", "title": "6. Position sizing: decide the loss before the trade",
-        "body": "Position sizing starts with a maximum planned loss, then relates that amount to the distance between entry and stop. PaperLab's default model risks at most 0.25% of virtual equity per position and caps the position's notional value at 15% of equity. These are conservative simulator settings, not a recommended real-money allocation.",
+        "body": "Position sizing starts with a maximum planned loss, then relates that amount to the distance between entry and stop. PaperLab's aggressive default PAPER profile plans 0.90% equity risk per position and caps notional value at 25% of equity. These are simulator settings only, not a recommended real-money allocation; planned risk is not a guaranteed maximum loss.",
         "risk": "The planned risk is not a guaranteed maximum loss. Gaps, slippage, data outages and software faults can make actual execution worse.",
         "source": "KingSeal BTC PaperLab risk model", "url": "https://www.afm.nl/nl-nl/consumenten/themas/crypto/risicos-van-crypto"
     },
@@ -170,13 +170,13 @@ KNOWLEDGE = [
     },
     {
         "category": "Limitations", "title": "17. What this bot can and cannot know",
-        "body": "This application is a transparent rule-based trading simulator, not a trained large language model. It has no hidden knowledge of future prices, private order flow, breaking news or exchange account state. Its built-in library is a curated set of learning notes and regulator/exchange references, not one million articles. It uses indicators calculated from real BTC/EUR candles.",
+        "body": "This application is a transparent rule-based trading simulator, not a trained large language model. It has no hidden knowledge of future prices, private order flow, breaking news or exchange account state. Its built-in library is a curated set of learning notes and regulator/exchange references, not one million articles. It uses indicators calculated from real one-minute EUR spot candles for BTC, ETH, SOL, XRP, ADA and DOGE when those Kraken markets are online.",
         "risk": "Signals are hypotheses, not financial advice or promises. A strategy may stop working as market conditions change.",
         "source": "AFM and ESMA crypto-asset warnings", "url": "https://www.esma.europa.eu/press-news/esma-news/eu-supervisory-authorities-warn-consumers-risks-and-limited-protection-certain"
     },
     {
         "category": "Risk management", "title": "18. Daily loss limits and emergency stops",
-        "body": "PaperLab measures daily equity loss using realized and unrealized P/L. At the 1% default threshold it pauses new entries and attempts to close an open virtual position on the next valid quote. The daily circuit is not a guaranteed maximum-loss boundary.",
+        "body": "PaperLab measures daily equity loss using realized and unrealized P/L. At the 4% default threshold it pauses new entries and attempts to close an open virtual position on the next valid quote. The daily circuit is not a guaranteed maximum-loss boundary.",
         "risk": "A daily limit is a guardrail, not a guarantee that losses cannot exceed the limit.",
         "source": "KingSeal BTC PaperLab risk model", "url": "https://www.afm.nl/nl-nl/consumenten/themas/crypto/risicos-van-crypto"
     },
@@ -244,6 +244,44 @@ def request_json(path: str, params: dict[str, Any] | None = None) -> dict[str, A
     return result
 
 
+def format_market_price(value: float) -> str:
+    """Format coin prices without hiding small EUR prices behind 2-decimal rounding."""
+    magnitude = abs(float(value))
+    if magnitude >= 1000:
+        decimals = 2
+    elif magnitude >= 10:
+        decimals = 3
+    elif magnitude >= 1:
+        decimals = 4
+    elif magnitude >= 0.01:
+        decimals = 5
+    else:
+        decimals = 7
+    return f"{value:,.{decimals}f}"
+
+
+def normalize_candle_gaps(candles: list[dict[str, float]], interval_seconds: int = 60,
+                          max_gap_candles: int = 5) -> list[dict[str, float]]:
+    """Insert flat, zero-volume candles for short no-trade gaps; preserve large gaps."""
+    if not candles:
+        return []
+    interval_seconds = max(1, int(interval_seconds))
+    output: list[dict[str, float]] = [dict(candles[0])]
+    for candle in candles[1:]:
+        previous = output[-1]
+        delta = float(candle["time"]) - float(previous["time"])
+        missing = int(round(delta / interval_seconds)) - 1 if delta > interval_seconds * 1.5 else 0
+        if 0 < missing <= max_gap_candles and abs(delta - (missing + 1) * interval_seconds) <= interval_seconds * 0.2:
+            close = float(previous["close"])
+            for step in range(1, missing + 1):
+                output.append({
+                    "time": float(previous["time"] + interval_seconds * step),
+                    "open": close, "high": close, "low": close, "close": close, "volume": 0.0,
+                })
+        output.append(dict(candle))
+    return output[-720:]
+
+
 def fetch_market(interval: int, pair: str = PAIR) -> tuple[dict[str, Any], list[dict[str, float]]]:
     ticker_result = request_json("Ticker", {"pair": pair})
     if not ticker_result:
@@ -285,6 +323,7 @@ def fetch_market(interval: int, pair: str = PAIR) -> tuple[dict[str, Any], list[
         if candles and candle["time"] <= candles[-1]["time"]:
             raise RuntimeError("Kraken OHLC timestamps are not strictly increasing.")
         candles.append(candle)
+    candles = normalize_candle_gaps(candles, interval * 60)
     if len(candles) < 101:
         raise RuntimeError(f"Not enough closed candles returned ({len(candles)}); at least 101 are required.")
     return ticker, candles
@@ -374,7 +413,7 @@ def fetch_multi_market(interval: int = 1) -> dict[str, dict[str, Any]]:
                     raise RuntimeError("non-increasing candle timestamps")
                 candles.append(candle)
             markets[symbol] = {
-                "ticker": ticker, "candles": candles, "pair": meta["pair"],
+                "ticker": ticker, "candles": normalize_candle_gaps(candles, interval * 60), "pair": meta["pair"],
                 "name": CRYPTO_ASSETS[symbol]["name"],
             }
         except Exception as exc:
@@ -488,11 +527,11 @@ def calculate_indicators(candles: list[dict[str, float]]) -> dict[str, list[floa
 
 
 def entry_setup_at(candles: list[dict[str, float]], ind: dict[str, list[float]], i: int) -> tuple[bool, str]:
-    """Score a completed-candle BTC long setup for the 1-minute paper engine.
+    """Find actionable 1-minute long setups without requiring a perfect indicator stack.
 
-    A setup may be triggered by a recent bullish EMA cross, a pullback reclaim,
-    or a short-range breakout in an aligned uptrend. This is a deterministic
-    rules engine, not a prediction model or a guarantee of profitable trades.
+    Triggers are a recent EMA cross, a pullback reclaim, or a confirmed short-range
+    breakout. Hard safety/quality gates remain; the score is a confirmation aid,
+    not a probability or a prediction.
     """
     if i < 100:
         return False, "Waiting for 100 closed candles to warm up trend indicators."
@@ -504,80 +543,74 @@ def entry_setup_at(candles: list[dict[str, float]], ind: dict[str, list[float]],
     previous = candles[i - 1]
     fast, slow, trend = ind["ema12"][i], ind["ema26"][i], ind["ema50"][i]
     prev_fast = ind["ema12"][i - 1]
-    price = candle["close"]
-    rsi_value = ind["rsi14"][i]
-    atr_value = ind["atr14"][i]
-    adx_value = ind["adx14"][i]
-    macd_now, macd_prev = ind["macd_hist"][i], ind["macd_hist"][i - 1]
+    price = float(candle["close"])
+    rsi_value = float(ind["rsi14"][i])
+    atr_value = float(ind["atr14"][i])
+    adx_value = float(ind["adx14"][i])
+    macd_now, macd_prev = float(ind["macd_hist"][i]), float(ind["macd_hist"][i - 1])
     if not finite_positive(price) or not finite_positive(atr_value):
         return False, "Price or ATR is invalid; entry blocked."
 
     atr_pct = atr_value / price * 100.0
-    slope_index = max(0, i - 5)
-    ema50_rising = trend >= ind["ema50"][slope_index] * 0.9995
-    volume_window = [c["volume"] for c in candles[max(0, i - 20):i]]
+    ema50_rising = trend >= ind["ema50"][max(0, i - 5)] * 0.999
+    volume_window = [float(c["volume"]) for c in candles[max(0, i - 20):i]]
     avg_volume = sum(volume_window) / len(volume_window) if volume_window else 0.0
-    volume_ok = avg_volume <= 0 or candle["volume"] >= avg_volume * 0.35
-
-    candle_range = max(candle["high"] - candle["low"], 1e-12)
-    close_location = (price - candle["low"]) / candle_range
-    bullish_close = candle["close"] > candle["open"] and close_location >= 0.45
+    volume_floor_ok = avg_volume <= 0 or candle["volume"] >= avg_volume * 0.10
+    candle_range = max(float(candle["high"]) - float(candle["low"]), 1e-12)
+    close_location = (price - float(candle["low"])) / candle_range
+    bullish_close = price >= float(candle["open"]) * 0.998 and close_location >= 0.32
     extension_atr = (price - slow) / atr_value
 
-    cross_start = max(1, i - 4)
+    cross_start = max(1, i - 7)
     recent_cross = any(
         ind["ema12"][j - 1] <= ind["ema26"][j - 1]
         and ind["ema12"][j] > ind["ema26"][j]
         for j in range(cross_start, i + 1)
     )
     pullback_reclaim = (
-        fast > slow
-        and price > fast
-        and bullish_close
-        and (
-            previous["close"] <= prev_fast
-            or candle["low"] <= fast - 0.15 * atr_value
-        )
+        fast >= slow * 0.995 and price > fast * 0.998 and bullish_close
+        and (previous["close"] <= prev_fast * 1.0001
+             or candle["low"] <= fast - 0.20 * atr_value)
     )
-    prior_highs = [c["high"] for c in candles[max(0, i - 8):i]]
-    breakout = bool(prior_highs) and price > max(prior_highs) and close_location >= 0.60
+    prior_highs = [float(c["high"]) for c in candles[max(0, i - 5):i]]
+    breakout = bool(prior_highs) and price > max(prior_highs) * 1.00005 and close_location >= 0.42
     trigger = recent_cross or pullback_reclaim or breakout
 
-    macd_ok = macd_now >= macd_prev or macd_now > 0.0
-    # Seven soft confirmations; four must pass. Hard risk/quality gates below
-    # still apply, so a score can never override an invalid quote or trend.
+    # MACD is allowed to be slightly below zero during a turn, but it must not
+    # be deteriorating sharply. RSI/ADX contribute to the score, not a hard wall.
+    macd_ok = macd_now >= macd_prev - atr_value * 0.025 or macd_now > 0.0
     score_checks = [
         ema50_rising,
-        45.0 <= rsi_value <= 70.0,
-        adx_value >= 14.0,
+        40.0 <= rsi_value <= 74.0,
+        adx_value >= 12.0,
         macd_now > 0.0,
-        avg_volume <= 0 or candle["volume"] >= avg_volume * 0.70,
-        close_location >= 0.60,
-        extension_atr <= 1.60,
+        avg_volume <= 0 or candle["volume"] >= avg_volume * 0.60,
+        close_location >= 0.58,
+        extension_atr <= 1.80,
     ]
     score = sum(1 for passed in score_checks if passed)
-    minimum_score = 4
+    minimum_score = 3
 
     filters = [
-        (trigger, "No recent bullish cross, pullback reclaim or range breakout."),
-        (price > trend and fast > slow, "Price/EMA trend is not aligned above EMA 50."),
-        (40.0 <= rsi_value <= 76.0, f"RSI {rsi_value:.1f} is outside the 40–76 entry band."),
-        (adx_value >= 10.0, f"ADX {adx_value:.1f} is too weak (minimum 10)."),
-        (macd_ok, "MACD histogram is negative and still falling."),
-        (0.025 <= atr_pct <= 1.50, f"One-minute volatility is outside 0.025–1.50% (ATR {atr_pct:.3f}%)."),
-        (extension_atr <= 2.50, "Price is too far above EMA 26; the bot will not chase."),
+        (trigger, "No recent bullish cross, EMA pullback reclaim or 5-candle breakout."),
+        (price >= trend * 0.995 and fast >= slow * 0.995,
+         "Price and short EMAs are not aligned with the medium-term trend."),
+        (32.0 <= rsi_value <= 84.0, f"RSI {rsi_value:.1f} is outside the 32–84 momentum band."),
+        (macd_ok, "MACD momentum is falling too quickly."),
+        (0.008 <= atr_pct <= 2.00,
+         f"One-minute volatility is outside 0.008–2.00% (ATR {atr_pct:.3f}%)."),
+        (extension_atr <= 3.50, "Price is too far above EMA 26; the bot will not chase."),
         (bullish_close, "Latest closed candle has no bullish close confirmation."),
-        (volume_ok, "Volume is unusually weak versus its recent average."),
-        (score >= minimum_score, f"Only {score}/7 momentum confirmations passed; at least {minimum_score}/7 are required."),
+        (volume_floor_ok, "Volume is extremely weak versus its recent average."),
+        (score >= minimum_score,
+         f"Only {score}/7 momentum confirmations passed; at least {minimum_score}/7 are required."),
     ]
     failed = [reason for ok, reason in filters if not ok]
     if failed:
         return False, f"Entry score {score}/7. " + " ".join(failed[:3])
-    trigger_name = "EMA cross" if recent_cross else "pullback reclaim" if pullback_reclaim else "range breakout"
-    return True, (
-        f"BUY setup · {trigger_name} · score {score}/7. Trend, momentum and candle checks align. "
-        "Paper simulation only; this is not a forecast."
-    )
+    trigger_name = "EMA cross" if recent_cross else "pullback reclaim" if pullback_reclaim else "5-candle breakout"
+    return True, f"BUY setup · {trigger_name} · score {score}/7 · trend, momentum and candle quality confirmed. Paper simulation only."
+
 
 def strategy_signal(candles: list[dict[str, float]], ind: dict[str, list[float]]) -> tuple[str, str, float]:
     i = len(candles) - 1
@@ -586,22 +619,21 @@ def strategy_signal(candles: list[dict[str, float]], ind: dict[str, list[float]]
     price = candles[i]["close"]
     fast, slow, trend = ind["ema12"][i], ind["ema26"][i], ind["ema50"][i]
     strength = ind["rsi14"][i]
-    adx_value = ind.get("adx14", [0.0] * len(candles))[i]
     atr_value = ind["atr14"][i]
     setup, reason = entry_setup_at(candles, ind, i)
     if setup:
         return "BUY SETUP", reason, strength
-    if price < trend or fast < slow or adx_value < 15:
-        return "DEFENSIVE", reason, strength
-    if strength > 70 or (atr_value > 0 and (price - slow) / atr_value > 2.2):
-        return "HOT / WAIT", reason, strength
-    if strength < 40:
-        return "WEAK / WAIT", reason, strength
-    return "WAIT / FILTERED", reason, strength
+    if price < trend * 0.995 and fast < slow * 0.995:
+        return "DOWNTREND / WAIT", reason, strength
+    if strength > 84 or (atr_value > 0 and (price - slow) / atr_value > 3.5):
+        return "EXTENDED / WAIT", reason, strength
+    if strength < 32:
+        return "WEAK MOMENTUM", reason, strength
+    return "WATCHING", reason, strength
 
 
 class PaperAccount:
-    """Persistent BTC-only simulator account with strict entry/exit guardrails."""
+    """Persistent multi-crypto EUR paper account with strict entry/exit guardrails."""
 
     def __init__(self) -> None:
         self.initial = STARTING_BALANCE
@@ -790,8 +822,8 @@ class PaperAccount:
         # Short-timeframe risk distances include a minimum buffer so fees do not
         # dominate every trade. The target must still clear estimated round-trip
         # costs and provide enough reward relative to the stop.
-        stop_distance = max(atr_value * 2.0, price * 0.0035)
-        expected_target_distance = max(atr_value * 8.0, price * 0.022)
+        stop_distance = max(atr_value * 1.5, price * 0.0025)
+        expected_target_distance = max(atr_value * 6.0, price * 0.018)
         stop = price - stop_distance
         if stop <= 0:
             return "No entry: calculated stop price is invalid."
@@ -807,8 +839,8 @@ class PaperAccount:
         net_risk_distance = stop_distance + estimated_round_trip_cost
         if net_reward_distance <= 0:
             return "No entry: target does not cover estimated round-trip costs."
-        if net_reward_distance < net_risk_distance * 1.15:
-            return "No entry: projected reward after costs is below 1.15× planned risk."
+        if net_reward_distance < net_risk_distance * 1.05:
+            return "No entry: projected reward after costs is below 1.05× planned risk."
         if risk_per_btc <= 0:
             return "No entry: calculated risk per BTC is invalid."
         qty_by_risk = risk_cash / risk_per_btc
@@ -832,7 +864,7 @@ class PaperAccount:
             "spread_pct_at_entry": spread_pct, "stop_distance": stop_distance,
         }
         self.save()
-        return f"Paper BUY {asset_symbol} {qty:.6f} at {fmt_eur(entry)}; stop {fmt_eur(entry-stop_distance)}, target {fmt_eur(take)}."
+        return f"Paper BUY {asset_symbol} {qty:.6f} at €{format_market_price(entry)}; stop €{format_market_price(entry-stop_distance)}, target €{format_market_price(take)}."
 
     def close_position(self, price: float, reason: str, candle_time: float = 0.0) -> str:
         if not self.position:
@@ -865,7 +897,7 @@ class PaperAccount:
         else:
             self.consecutive_losses = 0
         self.save()
-        return f"Paper SELL {p.get('asset_symbol', 'BTC')} at {fmt_eur(exit_price)} · net P/L {fmt_eur(net)} · {reason}."
+        return f"Paper SELL {p.get('asset_symbol', 'BTC')} at €{format_market_price(exit_price)} · net P/L {fmt_eur(net)} · {reason}."
 
     def _check_daily_circuit_breaker(self, bid_price: float, candle_time: float) -> str | None:
         if self.position and self.daily_limit_hit(bid_price):
@@ -968,52 +1000,115 @@ class CandleChart(tk.Canvas):
         super().__init__(master, bg=PANEL2, highlightthickness=0, **kwargs)
         self.candles: list[dict[str, float]] = []
         self.ind: dict[str, list[float]] = {}
-        self.mode = "candles"
+        self.position: dict[str, Any] | None = None
+        self.symbol = "BTC"
         self.bind("<Configure>", lambda _e: self.draw())
 
-    def set_data(self, candles: list[dict[str, float]], ind: dict[str, list[float]]) -> None:
+    def set_data(self, candles: list[dict[str, float]], ind: dict[str, list[float]],
+                 position: dict[str, Any] | None = None, symbol: str = "BTC") -> None:
         self.candles, self.ind = candles, ind
+        self.position, self.symbol = position, symbol
         self.draw()
 
     def draw(self) -> None:
         self.delete("all")
-        w, h = max(200, self.winfo_width()), max(150, self.winfo_height())
-        left, right, top, bottom = 54, w - 14, 16, h - 42
-        chart_h = bottom - top
+        w, h = max(240, self.winfo_width()), max(170, self.winfo_height())
+        left, right, top = 62, w - 16, 16
+        price_bottom = h - 82
+        volume_top, volume_bottom = h - 68, h - 32
+        chart_h = max(40, price_bottom - top)
         if len(self.candles) < 3:
-            self.create_text(w/2, h/2, text="Waiting for live market candles…", fill=MUTED)
+            self.create_text(w / 2, h / 2, text="Waiting for live 1-minute candles…", fill=MUTED)
             return
+
         data = self.candles[-90:]
-        highs = [c["high"] for c in data]; lows = [c["low"] for c in data]
+        highs = [float(c["high"]) for c in data]
+        lows = [float(c["low"]) for c in data]
         hi, lo = max(highs), min(lows)
-        pad = max((hi - lo) * 0.08, hi * 0.001)
-        hi += pad; lo -= pad
-        if hi <= lo: hi, lo = lo + 1, lo
-        def y(v: float) -> float: return top + (hi - v) / (hi - lo) * chart_h
+        price_span = max(hi - lo, max(abs(hi), 1.0) * 0.0002)
+        pad = max(price_span * 0.10, abs(hi) * 0.00005)
+        hi += pad
+        lo = max(0.0, lo - pad)
+        if hi <= lo:
+            hi = lo + max(0.000001, abs(hi) * 0.001)
+
+        def y(value: float) -> float:
+            return top + (hi - value) / (hi - lo) * chart_h
+
+        first_time, last_time = float(data[0]["time"]), float(data[-1]["time"])
+        time_span = max(1.0, last_time - first_time)
+        def x_for(candle: dict[str, float]) -> float:
+            return left + (float(candle["time"]) - first_time) / time_span * (right - left)
+
+        tick = max(abs((hi + lo) / 2), 0.0000001)
+        base_decimals = 2 if tick >= 1000 else 3 if tick >= 10 else 4 if tick >= 1 else 5 if tick >= 0.01 else 7
+        tick_spacing = max((hi - lo) / 4.0, 1e-12)
+        spacing_decimals = max(0, min(8, int(math.ceil(-math.log10(tick_spacing))) + 1))
+        decimals = max(base_decimals, spacing_decimals)
+        self.create_text(left, 7, anchor="nw", text=f"{self.symbol}/EUR · KRAKEN 1M", fill=MUTED,
+                         font=("TkDefaultFont", 7, "bold"))
         for j in range(5):
             yy = top + chart_h * j / 4
-            val = hi - (hi-lo) * j / 4
+            value = hi - (hi - lo) * j / 4
             self.create_line(left, yy, right, yy, fill=BORDER, dash=(2, 4))
-            self.create_text(left - 8, yy, anchor="e", text=f"{val:,.0f}", fill=MUTED, font=("TkDefaultFont", 8))
-        step = (right - left) / len(data)
-        body_w = max(2, min(9, step * 0.58))
-        for idx, c in enumerate(data):
-            x = left + idx * step + step / 2
-            up = c["close"] >= c["open"]
+            self.create_text(left - 8, yy, anchor="e", text=f"{value:,.{decimals}f}",
+                             fill=MUTED, font=("TkDefaultFont", 8))
+
+        deltas = [x_for(data[k]) - x_for(data[k - 1]) for k in range(1, len(data))]
+        positive_deltas = sorted(d for d in deltas if d > 0)
+        median_step = positive_deltas[len(positive_deltas) // 2] if positive_deltas else (right - left) / 90
+        body_w = max(2.0, min(9.0, median_step * 0.62))
+        volume_max = max((float(c.get("volume", 0.0)) for c in data), default=0.0)
+        volume_max = max(volume_max, 1e-12)
+        self.create_text(left, volume_top - 3, anchor="sw", text="VOLUME", fill=MUTED,
+                         font=("TkDefaultFont", 7, "bold"))
+        for candle in data:
+            x = x_for(candle)
+            up = float(candle["close"]) >= float(candle["open"])
             color = GREEN if up else RED
-            self.create_line(x, y(c["high"]), x, y(c["low"]), fill=color, width=1)
-            y1, y2 = y(c["open"]), y(c["close"])
-            self.create_rectangle(x-body_w/2, min(y1,y2), x+body_w/2, max(y1,y2)+1, fill=color, outline=color)
-        # EMA overlays on the same real candle series.
+            wick_top, wick_bottom = y(float(candle["high"])), y(float(candle["low"]))
+            self.create_line(x, wick_top, x, wick_bottom, fill=color, width=1)
+            y_open, y_close = y(float(candle["open"])), y(float(candle["close"]))
+            body_top = min(y_open, y_close)
+            body_bottom = max(y_open, y_close)
+            if body_bottom - body_top < 2.0:
+                body_bottom = body_top + 2.0
+            self.create_rectangle(x - body_w / 2, body_top, x + body_w / 2,
+                                  body_bottom, fill=color, outline=color)
+            vol = max(0.0, float(candle.get("volume", 0.0)))
+            vol_height = (vol / volume_max) * (volume_bottom - volume_top - 4)
+            if vol_height > 0:
+                self.create_rectangle(x - body_w / 2, volume_bottom - vol_height,
+                                      x + body_w / 2, volume_bottom,
+                                      fill=("#245b48" if up else "#653b3e"), outline="")
+
         start = len(self.candles) - len(data)
-        for key, color in (("ema12", BLUE), ("ema26", AMBER)):
-            vals = self.ind.get(key, [])[start:]
-            if len(vals) == len(data):
-                pts = []
-                for idx, v in enumerate(vals): pts.extend([left + idx*step + step/2, y(v)])
-                if len(pts) >= 4: self.create_line(*pts, fill=color, width=1.5, smooth=False)
-        self.create_text(left, h-18, anchor="w", text=datetime.fromtimestamp(data[0]["time"]).strftime("%d %b %H:%M"), fill=MUTED, font=("TkDefaultFont", 8))
-        self.create_text(right, h-18, anchor="e", text=datetime.fromtimestamp(data[-1]["time"]).strftime("%d %b %H:%M"), fill=MUTED, font=("TkDefaultFont", 8))
+        for key, color in (("ema12", BLUE), ("ema26", AMBER), ("ema50", GREEN)):
+            values = self.ind.get(key, [])[start:]
+            if len(values) == len(data):
+                points: list[float] = []
+                for candle, value in zip(data, values):
+                    points.extend([x_for(candle), y(float(value))])
+                if len(points) >= 4:
+                    self.create_line(*points, fill=color, width=1.5, smooth=False)
+
+        if self.position and self.position.get("asset_symbol", self.symbol) == self.symbol:
+            for key, color, label in (("entry", CYAN, "ENTRY"), ("stop", RED, "STOP"), ("take", GREEN, "TARGET")):
+                level = self.position.get(key)
+                if finite_positive(level) and lo <= float(level) <= hi:
+                    yy = y(float(level))
+                    self.create_line(left, yy, right, yy, fill=color, dash=(4, 3), width=1)
+                    self.create_text(right - 3, yy - 8, anchor="e", text=label,
+                                     fill=color, font=("TkDefaultFont", 7, "bold"))
+
+        last_close = float(data[-1]["close"])
+        self.create_line(left, y(last_close), right, y(last_close), fill=CYAN, dash=(2, 3), width=1)
+        first_label = datetime.fromtimestamp(first_time).strftime("%d %b %H:%M")
+        last_label = datetime.fromtimestamp(last_time).strftime("%d %b %H:%M")
+        self.create_text(left, h - 12, anchor="w", text=first_label, fill=MUTED,
+                         font=("TkDefaultFont", 8))
+        self.create_text(right, h - 12, anchor="e", text=last_label, fill=MUTED,
+                         font=("TkDefaultFont", 8))
 
 
 class EquityChart(tk.Canvas):
@@ -1332,7 +1427,7 @@ class App(tk.Tk):
     def _build_dashboard(self) -> None:
         page = tk.Frame(self.content, bg=BG); self.pages["Dashboard"] = page
         cards = tk.Frame(page, bg=BG); cards.pack(fill="x", pady=(0,12))
-        self.price_card, self.price_value, self.price_sub = self._card(cards, "BTC / EUR last price", "Waiting…", "Public Kraken market data")
+        self.price_card, self.price_value, self.price_sub = self._card(cards, "CRYPTO / EUR last price", "Waiting…", "Public Kraken market data")
         self.price_card.pack(side="left", fill="x", expand=True, padx=(0,8))
         self.change_card, self.change_value, self.change_sub = self._card(cards, "24h change", "—", "Based on Kraken ticker")
         self.change_card.pack(side="left", fill="x", expand=True, padx=4)
@@ -1392,7 +1487,7 @@ class App(tk.Tk):
 
     def _build_paper_page(self) -> None:
         page = tk.Frame(self.content, bg=BG); self.pages["Paper Trader"] = page
-        intro = tk.Label(page, text="SIMULATED EXECUTION ONLY  ·  Signals use real BTC/EUR market data. No exchange orders can be sent.", bg=BG, fg=CYAN, font=("TkDefaultFont", 9, "bold")); intro.pack(anchor="w", pady=(0,12))
+        intro = tk.Label(page, text="SIMULATED EXECUTION ONLY  ·  Scans six real EUR crypto markets. No exchange orders can be sent.", bg=BG, fg=CYAN, font=("TkDefaultFont", 9, "bold")); intro.pack(anchor="w", pady=(0,12))
         cards = tk.Frame(page, bg=BG); cards.pack(fill="x")
         self.paper_cash_card, self.paper_cash_value, self.paper_cash_sub = self._card(cards, "Available virtual cash", fmt_eur(self.account.cash), "Spendable simulator balance")
         self.paper_cash_card.pack(side="left", fill="x", expand=True, padx=(0,8))
@@ -1616,20 +1711,33 @@ class App(tk.Tk):
         self.fetching = False
         self.market_data = markets
         self.current_prices = {}
+        diagnostics: list[dict[str, Any]] = []
         for symbol, data in markets.items():
-            ticker = data["ticker"]
-            price = float(ticker["c"][0])
-            bid = float(ticker["b"][0])
-            ask = float(ticker["a"][0])
-            if not all(finite_positive(x) for x in (price, bid, ask)) or bid > ask:
+            try:
+                ticker = data["ticker"]
+                price, bid, ask = (float(ticker[key][0]) for key in ("c", "b", "a"))
+                if not all(finite_positive(value) for value in (price, bid, ask)) or bid > ask:
+                    continue
+                spread_pct = (ask - bid) / price * 100.0
+                if spread_pct > 2.0 or len(data.get("candles", [])) < 101:
+                    continue
+                data["candles"] = normalize_candle_gaps(data["candles"], 60)
+                data["ind"] = calculate_indicators(data["candles"])
+                self.current_prices[symbol] = price
+                setup, reason = entry_setup_at(data["candles"], data["ind"], len(data["candles"]) - 1)
+                match = re.search(r"score (\d+)/7", reason, re.IGNORECASE)
+                diagnostics.append({
+                    "symbol": symbol, "setup": setup,
+                    "score": int(match.group(1)) if match else 0,
+                    "adx": float(data["ind"]["adx14"][-1]),
+                    "reason": reason, "spread": spread_pct,
+                })
+            except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
                 continue
-            if (ask - bid) / price * 100.0 > 2.0:
-                continue
-            data["ind"] = calculate_indicators(data["candles"])
-            self.current_prices[symbol] = price
-        self.market_data = {k: v for k, v in self.market_data.items() if k in self.current_prices}
+        self.market_data = {key: value for key, value in self.market_data.items() if key in self.current_prices}
+        self.scan_diagnostics = [item for item in diagnostics if item["symbol"] in self.market_data]
         if not self.market_data:
-            self.market_failure("Kraken did not return a valid quote and candle set for any supported EUR coin.")
+            self.market_failure("Kraken returned no valid EUR market with a complete 1-minute candle history. Check the connection and market feed.")
             return
 
         self.last_update = time.time()
@@ -1641,53 +1749,75 @@ class App(tk.Tk):
             held = self.market_data.get(held_symbol)
             if held:
                 ticker = held["ticker"]
-                price, bid, ask = float(ticker["c"][0]), float(ticker["b"][0]), float(ticker["a"][0])
+                price, bid, ask = (float(ticker[key][0]) for key in ("c", "b", "a"))
                 spread = (ask - bid) / price * 100.0
-                trade_message = self.account.evaluate(price, held["candles"][-1], held["ind"], held["candles"],
+                trade_message = self.account.evaluate(
+                    price, held["candles"][-1], held["ind"], held["candles"],
                     bid=bid, ask=ask, spread_pct=spread, asset_symbol=held_symbol,
                     asset_name=held["name"])
             else:
                 self.account.bot_running = False
                 self.account.save()
-                trade_message = f"Bot paused: {held_symbol}/EUR market data is unavailable. The virtual position is preserved; entries are disabled until the feed returns."
+                trade_message = f"Bot paused: {held_symbol}/EUR data is temporarily unavailable. The virtual position is preserved; entries are blocked until the feed returns."
         elif self.account.bot_running:
-            candidates = []
-            for symbol, data in self.market_data.items():
-                setup, reason = entry_setup_at(data["candles"], data["ind"], len(data["candles"]) - 1)
-                if setup:
-                    found = re.search(r"score (\d+)/7", reason)
-                    score = int(found.group(1)) if found else 0
-                    adx_value = data["ind"]["adx14"][-1]
-                    candidates.append((score, adx_value, symbol, data))
-            # Highest setup score first, then stronger trend. Only one coin can
-            # occupy the virtual account at a time, keeping exposure auditable.
-            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            for _score, _adx_value, symbol, data in candidates:
+            if self.account.daily_limit_hit():
+                self.account.bot_running = False
+                self.account.save()
+                trade_message = "Daily equity-loss circuit breaker reached. Paper bot paused automatically."
+            elif self.account.trades_today() >= self.account.max_trades_per_day:
+                self.account.bot_running = False
+                self.account.save()
+                trade_message = f"Daily trade limit ({self.account.max_trades_per_day}) reached. Paper bot paused automatically."
+            elif self.account.consecutive_losses >= self.account.max_consecutive_losses:
+                self.account.bot_running = False
+                self.account.save()
+                trade_message = "Consecutive-loss circuit breaker reached. Paper bot paused automatically."
+            candidates = sorted(
+                (item for item in self.scan_diagnostics if item["setup"]),
+                key=lambda item: (item["score"], item["adx"]), reverse=True)
+            for candidate in candidates if self.account.bot_running else []:
+                symbol = candidate["symbol"]
+                data = self.market_data[symbol]
                 ticker = data["ticker"]
-                price, bid, ask = float(ticker["c"][0]), float(ticker["b"][0]), float(ticker["a"][0])
+                price, bid, ask = (float(ticker[key][0]) for key in ("c", "b", "a"))
                 spread = (ask - bid) / price * 100.0
-                trade_message = self.account.evaluate(price, data["candles"][-1], data["ind"], data["candles"],
+                trade_message = self.account.evaluate(
+                    price, data["candles"][-1], data["ind"], data["candles"],
                     bid=bid, ask=ask, spread_pct=spread, asset_symbol=symbol,
                     asset_name=data["name"])
                 if self.account.position or (trade_message and "Bot paused" in trade_message):
                     break
+                # If an eligible setup is rejected only by execution/risk gates,
+                # continue checking the next ranked market instead of going idle.
 
         if self.selected_asset not in self.market_data:
             self.selected_asset = "BTC" if "BTC" in self.market_data else next(iter(self.market_data))
         selected = self.market_data[self.selected_asset]
         self.ticker, self.candles, self.ind = selected["ticker"], selected["candles"], selected["ind"]
-        price = float(self.ticker["c"][0]); bid = float(self.ticker["b"][0]); ask = float(self.ticker["a"][0])
+        price = float(self.ticker["c"][0])
+        bid, ask = float(self.ticker["b"][0]), float(self.ticker["a"][0])
         self.update_market_ui(price, bid, ask)
         self.refresh_crypto_watchlist()
+
+        ready_count = sum(1 for item in self.scan_diagnostics if item["setup"])
+        best = max(self.scan_diagnostics, key=lambda item: (item["score"], item["adx"]), default=None)
         if trade_message:
             self.activity_text.config(text=f"{datetime.now().astimezone().strftime('%H:%M:%S')} · {trade_message}")
-        else:
-            signal, reason, _strength = strategy_signal(self.candles, self.ind)
+        elif self.account.position:
+            held_symbol = str(self.account.position.get("asset_symbol", "BTC"))
+            self.activity_text.config(text=f"RUNNING · scanning {len(self.market_data)} EUR markets · holding {held_symbol}; its stop/target is monitored on every refresh.")
+        elif best:
             state = "RUNNING" if self.account.bot_running else "PAUSED"
-            held = f" · Holding {self.account.position.get('asset_symbol', 'BTC')}" if self.account.position else ""
-            self.activity_text.config(text=f"{state} · scanning {len(self.market_data)} EUR markets · {signal} · {reason}{held}")
+            self.activity_text.config(text=(
+                f"{state} · scanned {len(self.market_data)} coins · {ready_count} entry-ready · "
+                f"best watch: {best['symbol']} ({best['score']}/7) · {best['reason']}"))
+        else:
+            self.activity_text.config(text=f"Scanning {len(self.market_data)} EUR markets · no complete setup on the latest closed 1-minute candles.")
+        if hasattr(self, "scanner_status"):
+            self.scanner_status.config(text=f"{len(self.market_data)} live markets · {ready_count} entry-ready · refreshed every {POLL_SECONDS}s")
         self.refresh_header()
         self.update_paper_page()
+
 
     def refresh_crypto_watchlist(self) -> None:
         if not hasattr(self, "watchlist_tree"):
@@ -1701,7 +1831,7 @@ class App(tk.Tk):
             score_match = re.search(r"(?:Entry )?score (\d+/7)", reason, re.IGNORECASE)
             score = score_match.group(1) if score_match else "—"
             held = "OPEN" if self.account.position and self.account.position.get("asset_symbol") == symbol else "—"
-            values = (f"{symbol} / EUR", fmt_eur(price), fmt_pct(change), signal, score, held)
+            values = (f"{symbol} / EUR", f"€{format_market_price(price)}", fmt_pct(change), signal, score, held)
             if self.watchlist_tree.exists(symbol):
                 self.watchlist_tree.item(symbol, values=values)
             else:
@@ -1709,7 +1839,8 @@ class App(tk.Tk):
         for symbol in self.watchlist_tree.get_children():
             if symbol not in self.market_data:
                 self.watchlist_tree.delete(symbol)
-        self.scanner_status.config(text=f"{len(self.market_data)} active markets · 1-minute scan · click a row to inspect")
+        ready = sum(1 for item in getattr(self, "scan_diagnostics", []) if item.get("setup"))
+        self.scanner_status.config(text=f"{len(self.market_data)} active markets · {ready} entry-ready · 1-minute data")
 
     def select_watchlist_asset(self, _event: Any = None) -> None:
         selected = self.watchlist_tree.selection() if hasattr(self, "watchlist_tree") else ()
@@ -1743,7 +1874,7 @@ class App(tk.Tk):
         try:
             opening = float(self.ticker["o"]); change = (price / opening - 1) * 100 if opening else 0
         except Exception: pass
-        self.price_value.config(text=fmt_eur(price)); self.price_sub.config(text=f"Bid {fmt_eur(bid)}  ·  Ask {fmt_eur(ask)}  ·  Updated {datetime.now().astimezone().strftime('%H:%M:%S')}")
+        self.price_value.config(text=f"€{format_market_price(price)}"); self.price_sub.config(text=f"Bid €{format_market_price(bid)}  ·  Ask €{format_market_price(ask)}  ·  Updated {datetime.now().astimezone().strftime('%H:%M:%S')}")
         self.change_value.config(text=fmt_pct(change), fg=GREEN if change >= 0 else RED)
         self.change_sub.config(text="Kraken ticker · rolling 24h open")
         held_price = self.current_prices.get(self.account.position.get("asset_symbol", "BTC"), self.account.position.get("last_price", price)) if self.account.position else price
@@ -1777,7 +1908,8 @@ class App(tk.Tk):
         if self.account.position: risk_lines.append(f"Open {self.account.position.get('asset_symbol', 'BTC')} paper position · stop {fmt_eur(self.account.position['stop'])} · target {fmt_eur(self.account.position['take'])}.")
         if not risk_lines: risk_lines.append("No risk rule currently triggered. This does not mean the market is safe.")
         self.risk_text.config(text="\n".join(risk_lines))
-        self.chart.set_data(self.candles, self.ind)
+        held_position = self.account.position if self.account.position and self.account.position.get("asset_symbol", "BTC") == self.selected_asset else None
+        self.chart.set_data(self.candles, self.ind, held_position, self.selected_asset)
 
     def toggle_bot(self) -> None:
         if self.feed_status != "LIVE" or not self.market_data:
@@ -1845,11 +1977,11 @@ class App(tk.Tk):
             p = self.account.position
             asset_symbol = p.get("asset_symbol", "BTC")
             self.paper_position_value.config(text=f"{asset_symbol} · {p['qty']:.6f}")
-            self.paper_position_sub.config(text=f"Entry {fmt_eur(p['entry'])}")
+            self.paper_position_sub.config(text=f"Entry €{format_market_price(float(p['entry']))}")
             current_val = p["qty"]*held_price
             floating = current_val - p["qty"]*p["entry"] - p["entry_fee"]
-            self.position_detail.config(text=(f"Asset: {asset_symbol}/EUR\nQuantity: {p['qty']:.6f} {asset_symbol}\nEntry: {fmt_eur(p['entry'])}\nCurrent price: {fmt_eur(held_price)}\n"
-                f"Unrealized P/L (approx.): {fmt_eur(floating)}\nProtective stop: {fmt_eur(p['stop'])}\nTarget: {fmt_eur(p['take'])}\n"
+            self.position_detail.config(text=(f"Asset: {asset_symbol}/EUR\nQuantity: {p['qty']:.6f} {asset_symbol}\nEntry: €{format_market_price(float(p['entry']))}\nCurrent price: €{format_market_price(float(held_price))}\n"
+                f"Unrealized P/L (approx.): {fmt_eur(floating)}\nProtective stop: €{format_market_price(float(p['stop']))}\nTarget: €{format_market_price(float(p['take']))}\n"
                 f"Opened: {p['opened']}\nEntry reason: {p['reason']}\nSpread at entry: {p.get('spread_pct_at_entry', 0):.3f}%\n"
                 f"Re-entry cooldown: {self.account.cooldown_candles} closed candles\n\nThis position is virtual. It is not held on an exchange."))
         else:
@@ -1861,7 +1993,7 @@ class App(tk.Tk):
         for t in reversed(self.account.trades[-50:]):
             dt = str(t.get("time", ""))[11:19]
             color_tag = "positive" if float(t.get("pnl",0)) >= 0 else "negative"
-            self.trades_tree.insert("", "end", values=(dt, t.get("asset_symbol", "BTC"), fmt_eur(float(t.get("entry",0))), fmt_eur(float(t.get("exit",0))), fmt_eur(float(t.get("pnl",0))), t.get("reason", "")), tags=(color_tag,))
+            self.trades_tree.insert("", "end", values=(dt, t.get("asset_symbol", "BTC"), f"€{format_market_price(float(t.get('entry',0)))}", f"€{format_market_price(float(t.get('exit',0)))}", fmt_eur(float(t.get("pnl",0))), t.get("reason", "")), tags=(color_tag,))
         self.trades_tree.tag_configure("positive", foreground=GREEN); self.trades_tree.tag_configure("negative", foreground=RED)
 
     def save_settings(self) -> None:
@@ -2136,8 +2268,8 @@ class App(tk.Tk):
                         atr_prev = ind["atr14"][previous]
                         if setup and finite_positive(atr_prev):
                             buy = c["open"] * (1.0 + buy_cost_rate)
-                            stop_distance = max(2.0 * atr_prev, buy * 0.0035)
-                            target_distance = max(8.0 * atr_prev, buy * 0.022)
+                            stop_distance = max(1.5 * atr_prev, buy * 0.0025)
+                            target_distance = max(6.0 * atr_prev, buy * 0.018)
                             round_trip_cost_distance = buy * (
                                 2.0 * (self.account.fee_pct + self.account.slippage_pct)
                                 + min(self.account.max_spread_pct, 0.15)
@@ -2153,7 +2285,7 @@ class App(tk.Tk):
                             net_reward_distance = target_distance - round_trip_cost_distance
                             net_risk_distance = stop_distance + round_trip_cost_distance
                             if (finite_positive(qty) and net_reward_distance > 0
-                                    and net_reward_distance >= net_risk_distance * 1.15):
+                                    and net_reward_distance >= net_risk_distance * 1.05):
                                 cost = qty * buy
                                 entry_fee = cost * fee
                                 cash -= cost + entry_fee

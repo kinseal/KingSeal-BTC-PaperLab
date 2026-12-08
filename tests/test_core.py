@@ -222,7 +222,7 @@ class PaperLabTests(unittest.TestCase):
         setup, _reason = main.entry_setup_at(candles, ind, 119)
         self.assertTrue(setup)
         # Same bullish regime is not a second crossover.
-        ind["ema12"][114:119] = [100.0] * 5
+        ind["ema12"][111:119] = [100.0] * 8
         candles[119].update({"open": 100.0, "close": 100.1, "low": 100.0, "high": 100.2})
         setup_again, reason = main.entry_setup_at(candles, ind, 119)
         self.assertFalse(setup_again)
@@ -302,6 +302,74 @@ class PaperLabTests(unittest.TestCase):
         self.assertIn("already open", blocked.lower())
         acct.close_position(101.0, "test exit", 1_700_000_060)
         self.assertEqual(acct.trades[-1]["asset_symbol"], "SOL")
+
+    def test_fill_missing_minute_candles_for_chart_and_indicators(self):
+        candles = [
+            {"time": 1000.0, "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "volume": 5.0},
+            {"time": 1180.0, "open": 10.2, "high": 10.3, "low": 10.0, "close": 10.25, "volume": 7.0},
+        ]
+        fixed = main.normalize_candle_gaps(candles, 60)
+        self.assertEqual([c["time"] for c in fixed], [1000.0, 1060.0, 1120.0, 1180.0])
+        self.assertEqual(fixed[1]["volume"], 0.0)
+        self.assertEqual(fixed[2]["open"], 10.1)
+        self.assertEqual(fixed[-1]["close"], 10.25)
+
+    def test_market_price_format_keeps_small_coin_precision(self):
+        self.assertEqual(main.format_market_price(0.54321), "0.54321")
+        self.assertEqual(main.format_market_price(0.000012345), "0.0000123")
+        self.assertEqual(main.format_market_price(43740.7), "43,740.70")
+
+    def test_paper_engine_executes_a_valid_breakout_for_an_altcoin(self):
+        acct = main.PaperAccount()
+        candles = self.sample_candles(120)
+        ind = {
+            "ema12": [99.0] * 120, "ema26": [98.7] * 120,
+            "ema50": [98.0] * 120, "rsi14": [58.0] * 120,
+            "atr14": [0.5] * 120, "adx14": [16.0] * 120,
+            "macd_hist": [0.2] * 120,
+        }
+        previous_high = max(c["high"] for c in candles[114:119])
+        close = previous_high + 0.25
+        for j in range(108, 120):
+            ind["ema50"][j] = close - 1.35 + (j - 119) * 0.01
+            ind["ema12"][j] = close - 0.35 + (j - 119) * 0.02
+            ind["ema26"][j] = close - 0.85 + (j - 119) * 0.015
+        ind["ema12"][118] = candles[118]["close"] - 0.10
+        ind["ema26"][118] = ind["ema12"][118] - 0.50
+        candles[119].update({"open": previous_high + 0.01, "close": close,
+                             "low": previous_high - 0.03, "high": previous_high + 0.30,
+                             "volume": 20.0})
+        acct.bot_running = True
+        message = acct.evaluate(close, candles[-1], ind, candles,
+                                bid=close * 0.9995, ask=close * 1.0005,
+                                spread_pct=0.10, asset_symbol="SOL", asset_name="Solana")
+        self.assertIn("Paper BUY SOL", message)
+        self.assertIsNotNone(acct.position)
+        self.assertEqual(acct.position["asset_symbol"], "SOL")
+        self.assertGreater(acct.position["qty"], 0)
+
+    def test_confirmed_short_range_breakout_can_create_a_buy_setup(self):
+        candles = self.sample_candles(120)
+        ind = {
+            "ema12": [99.0] * 120, "ema26": [98.7] * 120,
+            "ema50": [98.0] * 120, "rsi14": [58.0] * 120,
+            "atr14": [0.5] * 120, "adx14": [16.0] * 120,
+            "macd_hist": [0.2] * 120,
+        }
+        previous_high = max(c["high"] for c in candles[114:119])
+        close = previous_high + 0.25
+        for j in range(108, 120):
+            ind["ema50"][j] = close - 1.35 + (j - 119) * 0.01
+            ind["ema12"][j] = close - 0.35 + (j - 119) * 0.02
+            ind["ema26"][j] = close - 0.85 + (j - 119) * 0.015
+        ind["ema12"][118] = candles[118]["close"] - 0.10
+        ind["ema26"][118] = ind["ema12"][118] - 0.50
+        candles[119].update({"open": previous_high + 0.01, "close": close,
+                             "low": previous_high - 0.03, "high": previous_high + 0.30,
+                             "volume": 20.0})
+        setup, reason = main.entry_setup_at(candles, ind, 119)
+        self.assertTrue(setup, reason)
+        self.assertIn("breakout", reason.lower())
 
     def test_entry_is_blocked_without_trend_strength_or_macd_confirmation(self):
         candles = self.sample_candles(120)
@@ -469,7 +537,7 @@ class UpdaterTests(unittest.TestCase):
                     zf.write(root / name, name)
             staging = Path(td) / "staging"
             staging.mkdir()
-            written = updater._extract_allowlisted(archive, staging, "1.5.0")
+            written = updater._extract_allowlisted(archive, staging, "1.6.0")
             self.assertTrue(updater.REQUIRED_FILES.issubset(written))
 
 
